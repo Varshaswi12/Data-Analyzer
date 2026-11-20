@@ -7,7 +7,12 @@ import {
   CheckCircle2,
   AlertCircle,
   X,
+<<<<<<< Updated upstream
   Sparkles,
+=======
+  File,
+  Layers,
+>>>>>>> Stashed changes
   Trash2,
   Download,
   Database,
@@ -309,21 +314,189 @@ export default function App() {
   );
 
   return (
-    <div className="min-h-screen bg-[#f3f4f7] flex items-center justify-center p-4 md:p-8">
-      {/* Outer Card Container */}
-      <div className="w-full max-w-[980px] bg-white rounded-[28px] shadow-[0_4px_30px_rgba(0,0,0,0.04)] border border-slate-200/70 overflow-hidden flex flex-col md:flex-row min-h-[580px]">
-        
-        {/* ================= LEFT SIDEBAR ================= */}
-        <aside className="w-full md:w-[250px] p-6 border-b md:border-b-0 md:border-r border-slate-100 flex flex-col justify-between bg-white select-none">
+    <div className="h-screen w-full bg-white flex flex-col md:flex-row overflow-hidden">
+      {/* ================= LEFT SIDEBAR ================= */}
+      <aside className="w-full md:w-64 lg:w-72 shrink-0 p-6 border-b md:border-b-0 md:border-r border-slate-200/80 flex flex-col justify-between bg-[#fbfcfd] select-none h-auto md:h-full overflow-y-auto">
+        <div>
+          {/* Logo */}
+          <div className="flex items-center gap-2.5 mb-7">
+            <div className="w-6 h-6 border-2 border-slate-800 rounded-md flex items-center justify-center relative">
+              <div className="w-3.5 h-3.5 border-t-2 border-l-2 border-slate-800 absolute -top-1 -left-1 rounded-sm"></div>
+            </div>
+            <h1 className="text-[17px] font-bold text-slate-900 tracking-tight">FileSpace</h1>
+          </div>
+
+          {/* + New upload button */}
+          <button
+            onClick={triggerBrowse}
+            className="w-full bg-[#f4f5f8] hover:bg-[#eaecee] transition-all text-slate-800 text-[13.5px] font-semibold py-2.5 px-4 rounded-xl flex items-center gap-2 shadow-xs cursor-pointer mb-7"
+          >
+            <Plus className="w-4 h-4 text-slate-700 stroke-[2.5]" />
+            <span>New upload</span>
+          </button>
+
+          {/* WORKSPACE Section */}
+          <div className="mb-6">
+            <span className="text-[11px] font-semibold uppercase tracking-wider text-slate-400 block px-1 mb-2">
+              WORKSPACE
+            </span>
+            <nav className="space-y-0.5">
+              <button
+                onClick={() => setActiveTab('recent')}
+                className={`w-full flex items-center gap-2.5 px-3 py-2 rounded-lg text-[13px] font-medium transition-colors ${
+                  activeTab === 'recent'
+                    ? 'bg-slate-100/70 text-slate-900 font-semibold'
+                    : 'text-slate-600 hover:bg-slate-50'
+                }`}
+              >
+                <Clock className="w-4 h-4 text-slate-500 stroke-[1.8]" />
+                <span>Recent</span>
+              </button>
+
+              <button
+                onClick={() => setActiveTab('library')}
+                className={`w-full flex items-center gap-2.5 px-3 py-2 rounded-lg text-[13px] font-medium transition-colors ${
+                  activeTab === 'library'
+                    ? 'bg-slate-100/70 text-slate-900 font-semibold'
+                    : 'text-slate-600 hover:bg-slate-50'
+                }`}
+              >
+                <Library className="w-4 h-4 text-slate-500 stroke-[1.8]" />
+                <span>Library</span>
+              </button>
+            </nav>
+          </div>
+
+          {/* RECENT FILES Section */}
           <div>
-            {/* Logo */}
-            <div className="flex items-center gap-2.5 mb-7">
-              <div className="w-6 h-6 border-2 border-slate-800 rounded-md flex items-center justify-center relative">
-                <div className="w-3.5 h-3.5 border-t-2 border-l-2 border-slate-800 absolute -top-1 -left-1 rounded-sm"></div>
+            <span className="text-[11px] font-semibold uppercase tracking-wider text-slate-400 block px-1 mb-2.5">
+              RECENT FILES
+            </span>
+            <div className="space-y-1.5 max-h-[calc(100vh-360px)] overflow-y-auto pr-1">
+              {recentFiles.map((file) => (
+                <div
+                  key={file.id}
+                  title={file.name}
+                  className="flex items-center gap-2.5 px-2 py-1.5 rounded-lg hover:bg-slate-50 transition-colors group cursor-pointer text-slate-700"
+                >
+                  <div className="shrink-0">{renderFileIcon(file.type)}</div>
+                  <span className="text-[13px] font-medium truncate text-slate-700 group-hover:text-slate-900">
+                    {file.name}
+                  </span>
+                </div>
+              ))}
+            </div>
+          </div>
+        </div>
+
+        {/* User/Intern Badge */}
+        <div className="pt-4 border-t border-slate-100 mt-6 flex items-center justify-between">
+          <div className="flex items-center gap-2">
+            <div className="w-7 h-7 rounded-full bg-emerald-100 text-emerald-800 font-bold text-xs flex items-center justify-center">
+              VK
+            </div>
+            <div className="leading-tight">
+              <p className="text-[12px] font-semibold text-slate-800">Vishali K</p>
+              <p className="text-[10px] text-slate-400">AI Workflow UI</p>
+            </div>
+          </div>
+        </div>
+      </aside>
+
+      {/* ================= MAIN CONTENT AREA ================= */}
+      <main className="flex-1 h-full overflow-y-auto p-6 md:p-10 lg:p-12 flex flex-col bg-white">
+        <div className="max-w-4xl w-full mx-auto flex-1 flex flex-col justify-start">
+          {/* Header */}
+          <div className="mb-6">
+            <h2 className="text-[22px] md:text-[26px] font-bold text-slate-900 tracking-tight">
+              Upload your files
+            </h2>
+            <p className="text-[13.5px] text-slate-500 mt-1">
+              Upload and organize your documents in one place.
+            </p>
+          </div>
+
+          {/* Error Notification Alert Banner */}
+          {errorMessage && (
+            <div className="mb-4 bg-red-50 border border-red-200 text-red-700 px-4 py-3 rounded-2xl flex items-start justify-between shadow-xs animate-in fade-in duration-200">
+              <div className="flex items-start gap-2.5">
+                <AlertCircle className="w-5 h-5 text-red-500 shrink-0 mt-0.5" />
+                <div className="text-[13px] leading-relaxed">
+                  <strong className="font-semibold block text-red-800 mb-0.5">Enter only document files!</strong>
+                  {errorMessage}
+                </div>
               </div>
-              <h1 className="text-[17px] font-bold text-slate-900 tracking-tight">FileSpace</h1>
+              <button
+                onClick={() => setErrorMessage(null)}
+                className="text-red-400 hover:text-red-700 p-1"
+              >
+                <X className="w-4 h-4" />
+              </button>
+            </div>
+          )}
+
+          {/* Success Alert Banner */}
+          {successMessage && (
+            <div className="mb-4 bg-emerald-50 border border-emerald-200 text-emerald-800 px-4 py-3 rounded-2xl flex items-center justify-between shadow-xs animate-in fade-in duration-200">
+              <div className="flex items-center gap-2.5 text-[13px] font-medium">
+                <CheckCircle2 className="w-4 h-4 text-emerald-600 shrink-0" />
+                <span>{successMessage}</span>
+              </div>
+              <button
+                onClick={() => setSuccessMessage(null)}
+                className="text-emerald-500 hover:text-emerald-800 p-1"
+              >
+                <X className="w-4 h-4" />
+              </button>
+            </div>
+          )}
+
+          {/* Hidden File Input */}
+          <input
+            ref={fileInputRef}
+            type="file"
+            multiple
+            accept=".pdf,.doc,.docx,.txt,.md,.rtf,.odt,.ipynb,.py,.r,.csv,.tsv,.xlsx,.xls,.json,.parquet,.xml"
+            onChange={handleFileInputChange}
+            className="hidden"
+          />
+
+          {/* Dropzone Area */}
+          <div
+            onDragOver={handleDragOver}
+            onDragLeave={handleDragLeave}
+            onDrop={handleDrop}
+            onClick={triggerBrowse}
+            className={`relative border-2 border-dashed rounded-[24px] p-8 md:p-12 text-center transition-all cursor-pointer select-none ${
+              isShaking ? 'shake border-red-400 bg-red-50/20' : ''
+            } ${
+              isDragging
+                ? 'border-emerald-500 bg-emerald-50/40 scale-[1.01]'
+                : 'border-slate-300 hover:border-slate-400 bg-white hover:bg-slate-50/50'
+            }`}
+          >
+            {/* Cloud Upload Icon */}
+            <div className="w-16 h-16 mx-auto mb-4 flex items-center justify-center text-slate-700">
+              <svg
+                className="w-12 h-12 stroke-[1.6]"
+                viewBox="0 0 24 24"
+                fill="none"
+                stroke="currentColor"
+              >
+                <path
+                  d="M17.5 19H9a7 7 0 1 1 6.71-9h1.79a4.5 4.5 0 1 1 0 9Z"
+                  strokeLinecap="round"
+                  strokeLinejoin="round"
+                />
+                <path
+                  d="M12 12v6m0-6 2.5 2.5M12 12 9.5 14.5"
+                  strokeLinecap="round"
+                  strokeLinejoin="round"
+                />
+              </svg>
             </div>
 
+<<<<<<< Updated upstream
             {/* + New upload button */}
             <button
               onClick={triggerBrowse}
@@ -337,12 +510,22 @@ export default function App() {
               )}
               <span>{isUploading ? 'Saving...' : 'New upload'}</span>
             </button>
+=======
+            {/* Text */}
+            <h3 className="text-[17px] font-bold text-slate-900 mb-1">
+              Drag and drop your files here
+            </h3>
+            <p className="text-[13px] text-slate-500 mb-4">
+              or <span className="text-slate-700 font-medium underline underline-offset-2">browse files</span> from your computer
+            </p>
+>>>>>>> Stashed changes
 
-            {/* WORKSPACE Section */}
-            <div className="mb-6">
-              <span className="text-[11px] font-semibold uppercase tracking-wider text-slate-400 block px-1 mb-2">
-                WORKSPACE
+            {/* Badge: Documents only */}
+            <div className="inline-flex items-center justify-center mb-3">
+              <span className="bg-[#d1fae5] text-[#065f46] text-[12px] font-semibold px-3 py-1 rounded-full">
+                Documents only
               </span>
+<<<<<<< Updated upstream
               <nav className="space-y-0.5">
                 <button
                   onClick={() => setActiveTab('recent')}
@@ -779,6 +962,74 @@ export default function App() {
           </div>
         </main>
       </div>
+=======
+            </div>
+
+            {/* Allowed formats subtext */}
+            <p className="text-[11.5px] font-medium text-slate-400 tracking-wider">
+              PDF · DOC · DOCX · TXT · MD · IPYNB
+            </p>
+          </div>
+
+          {/* Footer warning text under dashed area */}
+          <p className="text-[11.5px] text-slate-400 mt-3 text-left">
+            Supported files only. Images and videos are not allowed.
+          </p>
+
+          {/* List of currently uploaded files if any */}
+          {uploadedFiles.length > 0 && (
+            <div className="mt-6 pt-5 border-t border-slate-100">
+              <div className="flex items-center justify-between mb-3">
+                <h4 className="text-[13px] font-bold text-slate-800">
+                  Uploaded Files ({uploadedFiles.length})
+                </h4>
+                <button
+                  onClick={() => setUploadedFiles([])}
+                  className="text-[11px] text-slate-400 hover:text-red-500 transition-colors"
+                >
+                  Clear all
+                </button>
+              </div>
+
+              <div className="space-y-2 max-h-[160px] overflow-y-auto pr-1">
+                {uploadedFiles.map((file) => (
+                  <div
+                    key={file.id}
+                    className="flex items-center justify-between p-2.5 rounded-xl bg-slate-50 border border-slate-100 hover:border-slate-200 transition-all"
+                  >
+                    <div className="flex items-center gap-3 truncate">
+                      {renderFileIcon(file.type)}
+                      <div className="truncate">
+                        <p className="text-[13px] font-semibold text-slate-800 truncate">
+                          {file.name}
+                        </p>
+                        <p className="text-[11px] text-slate-400">{file.size} · {file.date}</p>
+                      </div>
+                    </div>
+
+                    <div className="flex items-center gap-2">
+                      <span className="text-[10.5px] font-medium uppercase px-2 py-0.5 rounded-md bg-emerald-50 text-emerald-700 border border-emerald-200">
+                        Ready for Agent
+                      </span>
+                      <button
+                        onClick={(e) => {
+                          e.stopPropagation();
+                          removeUploadedFile(file.id);
+                        }}
+                        className="p-1 text-slate-400 hover:text-red-500 transition-colors"
+                        title="Remove file"
+                      >
+                        <Trash2 className="w-3.5 h-3.5" />
+                      </button>
+                    </div>
+                  </div>
+                ))}
+              </div>
+            </div>
+          )}
+        </div>
+      </main>
+>>>>>>> Stashed changes
     </div>
   );
 }
