@@ -1,8 +1,8 @@
 import React, { useState, useEffect, useRef } from 'react';
 import {
   FileText,
-  Clock,
   Library,
+  MessageSquare,
   Plus,
   CheckCircle2,
   AlertCircle,
@@ -12,7 +12,11 @@ import {
   Database,
   RefreshCw,
   Loader2,
-  HardDrive
+  HardDrive,
+  Mic,
+  MicOff,
+  Paperclip,
+  Send
 } from 'lucide-react';
 
 // List of allowed document and dataset extensions
@@ -26,16 +30,14 @@ const ALLOWED_EXTENSIONS = [
 ];
 
 export default function App() {
-  const [recentFiles, setRecentFiles] = useState([]);
   const [uploadedFiles, setUploadedFiles] = useState([]);
-  const [isLoading, setIsLoading] = useState(true);
   const [isUploading, setIsUploading] = useState(false);
-  const [isDragging, setIsDragging] = useState(false);
   const [errorMessage, setErrorMessage] = useState(null);
   const [successMessage, setSuccessMessage] = useState(null);
-  const [isShaking, setIsShaking] = useState(false);
-  const [activeTab, setActiveTab] = useState('recent');
+  const [activeTab, setActiveTab] = useState('chat');
   const [searchQuery, setSearchQuery] = useState('');
+  const [promptText, setPromptText] = useState('');
+  const [isRecording, setIsRecording] = useState(false);
   const [dbStatus, setDbStatus] = useState({
     connected: false,
     checking: true,
@@ -45,6 +47,59 @@ export default function App() {
   });
 
   const fileInputRef = useRef(null);
+  const speechRecognitionRef = useRef(null);
+
+  useEffect(() => () => {
+    speechRecognitionRef.current?.stop();
+  }, []);
+
+  const toggleVoiceRecording = () => {
+    if (isRecording) {
+      speechRecognitionRef.current?.stop();
+      return;
+    }
+
+    const SpeechRecognition = window.SpeechRecognition || window.webkitSpeechRecognition;
+    if (!SpeechRecognition) {
+      setErrorMessage('Voice dictation is not supported in this browser. You can still type your prompt.');
+      return;
+    }
+
+    const recognition = new SpeechRecognition();
+    recognition.continuous = true;
+    recognition.interimResults = false;
+    recognition.lang = navigator.language || 'en-US';
+    recognition.onstart = () => setIsRecording(true);
+    recognition.onresult = (event) => {
+      const transcript = Array.from(event.results)
+        .slice(event.resultIndex)
+        .filter((result) => result.isFinal)
+        .map((result) => result[0].transcript.trim())
+        .filter(Boolean)
+        .join(' ');
+
+      if (transcript) {
+        setPromptText((current) => `${current}${current.trim() ? ' ' : ''}${transcript}`);
+      }
+    };
+    recognition.onerror = (event) => {
+      setIsRecording(false);
+      setErrorMessage(
+        event.error === 'not-allowed'
+          ? 'Microphone access was denied. Allow microphone access in your browser to dictate a prompt.'
+          : `Voice dictation stopped: ${event.error}. Please try again or type your prompt.`
+      );
+    };
+    recognition.onend = () => setIsRecording(false);
+    speechRecognitionRef.current = recognition;
+
+    try {
+      recognition.start();
+      setErrorMessage(null);
+    } catch (error) {
+      setErrorMessage(`Could not start voice dictation: ${error.message}`);
+    }
+  };
 
   // Helper to extract file extension
   const getFileExtension = (filename) => {
@@ -75,19 +130,15 @@ export default function App() {
   // Fetch saved files from MongoDB
   const fetchFiles = async () => {
     try {
-      setIsLoading(true);
       const res = await fetch('/api/files');
       if (res.ok) {
         const data = await res.json();
         if (data.success && Array.isArray(data.files)) {
           setUploadedFiles(data.files);
-          setRecentFiles(data.files.slice(0, 10));
         }
       }
     } catch (err) {
       console.error('Failed to load files from database:', err);
-    } finally {
-      setIsLoading(false);
     }
   };
 
@@ -113,9 +164,6 @@ export default function App() {
     });
 
     if (rejectedFiles.length > 0) {
-      setIsShaking(true);
-      setTimeout(() => setIsShaking(false), 500);
-
       setErrorMessage(
         `Invalid input: Enter only document or dataset files (PDF, DOC, DOCX, IPYNB, CSV, TXT, MD, etc.). Images, videos, and unsupported formats are not allowed.`
       );
@@ -160,30 +208,6 @@ export default function App() {
     }
   };
 
-  // Drag and drop handlers
-  const handleDragOver = (e) => {
-    e.preventDefault();
-    e.stopPropagation();
-    setIsDragging(true);
-  };
-
-  const handleDragLeave = (e) => {
-    e.preventDefault();
-    e.stopPropagation();
-    setIsDragging(false);
-  };
-
-  const handleDrop = (e) => {
-    e.preventDefault();
-    e.stopPropagation();
-    setIsDragging(false);
-
-    const droppedFiles = e.dataTransfer.files;
-    if (droppedFiles && droppedFiles.length > 0) {
-      validateAndProcessFiles(droppedFiles);
-    }
-  };
-
   const handleFileInputChange = (e) => {
     if (e.target.files && e.target.files.length > 0) {
       validateAndProcessFiles(e.target.files);
@@ -206,7 +230,6 @@ export default function App() {
       const data = await res.json();
       if (res.ok && data.success) {
         setUploadedFiles((prev) => prev.filter((f) => f.id !== id));
-        setRecentFiles((prev) => prev.filter((f) => f.id !== id));
         setSuccessMessage(`File "${name}" removed from MongoDB.`);
       } else {
         setErrorMessage(data.message || 'Failed to delete file from database.');
@@ -228,7 +251,6 @@ export default function App() {
       const data = await res.json();
       if (res.ok && data.success) {
         setUploadedFiles([]);
-        setRecentFiles([]);
         setSuccessMessage('All files deleted from MongoDB.');
       } else {
         setErrorMessage(data.message || 'Failed to clear files.');
@@ -248,35 +270,35 @@ export default function App() {
     const ext = (type || '').toLowerCase();
     if (ext === 'pdf') {
       return (
-        <span className="w-8 h-8 flex items-center justify-center bg-[#f1f1ed] text-[#55564f] rounded-lg text-[8px] font-bold tracking-tight">
+        <span className="w-8 h-8 flex items-center justify-center bg-[#edf1f7] text-[#53627a] rounded-lg text-[8px] font-bold tracking-tight">
           PDF
         </span>
       );
     }
     if (ext === 'ipynb' || ext === 'py' || ext === 'r') {
       return (
-        <span className="w-8 h-8 flex items-center justify-center bg-[#eef1ec] text-[#5f6658] rounded-lg font-bold text-xs">
+        <span className="w-8 h-8 flex items-center justify-center bg-[#eaf0f7] text-[#526783] rounded-lg font-bold text-xs">
           &lt;/&gt;
         </span>
       );
     }
     if (ext === 'doc' || ext === 'docx') {
       return (
-        <span className="w-8 h-8 flex items-center justify-center bg-[#ecefee] text-[#55564f] rounded-lg text-[8px] font-bold tracking-tight">
+        <span className="w-8 h-8 flex items-center justify-center bg-[#edf1f7] text-[#53627a] rounded-lg text-[8px] font-bold tracking-tight">
           DOC
         </span>
       );
     }
     if (ext === 'csv' || ext === 'xlsx' || ext === 'xls') {
       return (
-        <span className="w-8 h-8 flex items-center justify-center bg-[#eaf0e7] text-[#5f6658] rounded-lg text-[8px] font-bold tracking-tight">
+        <span className="w-8 h-8 flex items-center justify-center bg-[#eaf0f7] text-[#526783] rounded-lg text-[8px] font-bold tracking-tight">
           XLS
         </span>
       );
     }
     if (ext === 'json') {
       return (
-        <span className="w-8 h-8 flex items-center justify-center bg-[#f1eee8] text-[#696458] rounded-lg text-[8px] font-bold tracking-tight">
+        <span className="w-8 h-8 flex items-center justify-center bg-[#eff1f5] text-[#657187] rounded-lg text-[8px] font-bold tracking-tight">
           JSON
         </span>
       );
@@ -301,7 +323,7 @@ export default function App() {
             </div>
             <div>
               <h1 className="text-[15px] font-bold text-[#172033] tracking-tight leading-tight">FileSpace</h1>
-              <p className="text-[10px] text-[#9a9b94] mt-0.5">Document workspace</p>
+              <p className="text-[10px] text-[#8994a4] mt-0.5">Document workspace</p>
             </div>
           </div>
 
@@ -316,7 +338,7 @@ export default function App() {
             ) : (
               <Plus className="w-4 h-4 text-white stroke-[2.5]" />
             )}
-            <span>{isUploading ? 'Saving...' : 'New upload'}</span>
+            <span>{isUploading ? 'Uploading...' : 'Upload files'}</span>
           </button>
 
           {/* WORKSPACE Section */}
@@ -326,15 +348,15 @@ export default function App() {
             </span>
             <nav className="space-y-0.5">
               <button
-                onClick={() => setActiveTab('recent')}
+                onClick={() => setActiveTab('chat')}
                 className={`w-full flex items-center gap-2.5 px-3 py-2 rounded-lg text-[13px] font-medium transition-colors ${
-                  activeTab === 'recent'
+                  activeTab === 'chat'
                     ? 'bg-[#e9eef6] text-[#172033] font-semibold'
                     : 'text-[#68718a] hover:bg-[#f2f4f8]'
                 }`}
               >
-                <Clock className="w-4 h-4 text-slate-500 stroke-[1.8]" />
-                <span>Recent</span>
+                <MessageSquare className="w-4 h-4 text-slate-500 stroke-[1.8]" />
+                <span>Chat</span>
               </button>
 
               <button
@@ -358,53 +380,30 @@ export default function App() {
             </nav>
           </div>
 
-          {/* RECENT FILES Section */}
-          <div>
-            <div className="flex items-center justify-between px-1 mb-2.5">
-              <span className="text-[11px] font-semibold uppercase tracking-wider text-slate-400">
-                RECENT FILES
-              </span>
-              <button
-                onClick={fetchFiles}
-                title="Refresh from MongoDB"
-                className="text-slate-400 hover:text-slate-700 transition-colors p-0.5"
-              >
-                <RefreshCw className="w-3 h-3" />
-              </button>
+          <section className="mt-8">
+            <p className="px-1 text-[11px] font-semibold uppercase tracking-wider text-slate-400">
+              Chat history
+            </p>
+            <div className="mt-3 rounded-xl border border-[#e4e9f0] bg-[#f7f9fc] px-3 py-4">
+              <div className="mb-2 flex h-8 w-8 items-center justify-center rounded-lg bg-white text-[#71839d] shadow-sm">
+                <MessageSquare className="h-4 w-4" />
+              </div>
+              <p className="text-[12px] font-semibold text-[#526078]">No conversations yet</p>
+              <p className="mt-1 text-[10px] leading-4 text-[#929cac]">
+                Your recent conversations will appear here.
+              </p>
             </div>
-
-            <div className="space-y-1.5 max-h-[calc(100vh-420px)] overflow-y-auto pr-1">
-              {recentFiles.length === 0 ? (
-                <p className="text-[11.5px] text-slate-400 px-2 py-1 italic">
-                  {isLoading ? 'Loading files...' : 'No files uploaded yet.'}
-                </p>
-              ) : (
-                recentFiles.map((file) => (
-                  <div
-                    key={file.id}
-                    onClick={() => handleDownload(file.id)}
-                    title={`Click to download ${file.name}`}
-                    className="flex items-center gap-2.5 px-2 py-1.5 rounded-lg hover:bg-slate-50 transition-colors group cursor-pointer text-slate-700"
-                  >
-                    <div className="shrink-0">{renderFileIcon(file.type)}</div>
-                    <span className="text-[13px] font-medium truncate text-slate-700 group-hover:text-slate-900">
-                      {file.name}
-                    </span>
-                  </div>
-                ))
-              )}
-            </div>
-          </div>
+          </section>
         </div>
 
         {/* Database & User Badge */}
-        <div className="pt-4 border-t border-[#e5e6df] mt-6 space-y-3">
+        <div className="pt-4 border-t border-[#e1e6ee] mt-6 space-y-3">
           {/* MongoDB Connection Status Indicator */}
           <div
             className={`flex items-center gap-2 px-2.5 py-1.5 rounded-xl border text-[11px] font-medium transition-colors ${
               dbStatus.connected
-                ? 'bg-[#eef1ea] border-[#dde3d7] text-[#616958]'
-                : 'bg-[#f3f1ec] border-[#e5e1d8] text-[#777268]'
+                ? 'bg-[#f1f5fb] border-[#dce5f1] text-[#526783]'
+                : 'bg-[#f6f3ed] border-[#ebe3d5] text-[#857149]'
             }`}
           >
             <Database className="w-3.5 h-3.5 shrink-0" />
@@ -422,35 +421,35 @@ export default function App() {
             </div>
             <span
               className={`w-2 h-2 rounded-full shrink-0 ${
-                dbStatus.connected ? 'bg-emerald-500 animate-pulse' : 'bg-amber-500'
+                dbStatus.connected ? 'bg-[#4f7db8] animate-pulse' : 'bg-[#c28a3a]'
               }`}
             />
           </div>
 
           <div className="flex items-center gap-2">
-            <div className="w-7 h-7 rounded-full bg-emerald-100 text-emerald-800 font-bold text-xs flex items-center justify-center">
+            <div className="w-7 h-7 rounded-full bg-[#e6eef9] text-[#42628b] font-bold text-xs flex items-center justify-center">
               VK
             </div>
             <div className="leading-tight">
               <p className="text-[12px] font-semibold text-slate-800">Vishali K</p>
-              <p className="text-[10px] text-slate-400">AI Workflow UI & MongoDB</p>
+              <p className="text-[10px] text-slate-400">Personal workspace</p>
             </div>
           </div>
         </div>
       </aside>
 
       {/* ================= MAIN CONTENT AREA ================= */}
-      <main className="flex-1 h-full overflow-y-auto p-5 md:p-8 lg:p-10 flex flex-col justify-between bg-[#eef1f5]">
+      <main className="flex-1 h-full overflow-y-auto p-5 pt-7 md:p-9 md:pt-10 lg:p-10 flex flex-col justify-between bg-[#f3f5f9]">
         <div className="max-w-5xl w-full mx-auto flex-1 flex flex-col justify-start">
           {/* Header */}
           <div className="flex flex-col md:flex-row md:items-center justify-between gap-3 mb-7">
             <div>
               <h2 className="text-[24px] md:text-[32px] font-bold text-[#172033] tracking-[-0.03em]">
-                {activeTab === 'recent' ? 'Upload your files' : 'File Library'}
+                {activeTab === 'chat' ? 'Your workspace' : 'File library'}
               </h2>
-              <p className="text-[13px] text-[#85877f] mt-1.5">
-                {activeTab === 'recent'
-                  ? 'Upload and store your documents directly in MongoDB.'
+              <p className="text-[13px] text-[#788397] mt-1.5">
+                {activeTab === 'chat'
+                  ? 'Add documents and describe what you want to explore.'
                   : `Manage and download all ${uploadedFiles.length} file(s) saved in MongoDB.`}
               </p>
             </div>
@@ -460,7 +459,7 @@ export default function App() {
               <span
                 className={`inline-flex items-center gap-1.5 px-3 py-1 rounded-full text-[11px] font-semibold ${
                   dbStatus.connected
-                    ?                                         'bg-[#edf4ff] text-[#526783] border border-[#d8e5f5]'
+                    ? 'bg-[#edf4ff] text-[#526783] border border-[#d8e5f5]'
                     : 'bg-[#fff4df] text-[#856d3d] border border-[#eedfb9]'
                 }`}
               >
@@ -501,14 +500,14 @@ export default function App() {
 
           {/* Success Alert Banner */}
           {successMessage && (
-            <div className="mb-4 bg-emerald-50 border border-emerald-200 text-emerald-800 px-4 py-3 rounded-2xl flex items-center justify-between shadow-xs animate-in fade-in duration-200">
+            <div className="mb-4 bg-[#eef6ff] border border-[#d6e5f8] text-[#456486] px-4 py-3 rounded-2xl flex items-center justify-between shadow-sm animate-in fade-in duration-200">
               <div className="flex items-center gap-2.5 text-[13px] font-medium">
-                <CheckCircle2 className="w-4 h-4 text-emerald-600 shrink-0" />
+                <CheckCircle2 className="w-4 h-4 text-[#4f7db8] shrink-0" />
                 <span>{successMessage}</span>
               </div>
               <button
                 onClick={() => setSuccessMessage(null)}
-                className="text-emerald-500 hover:text-emerald-800 p-1"
+                className="text-[#8298b4] hover:text-[#456486] p-1"
               >
                 <X className="w-4 h-4" />
               </button>
@@ -525,157 +524,61 @@ export default function App() {
             className="hidden"
           />
 
-          {/* TAB CONTENT: RECENT (UPLOAD & CURRENT FILES) */}
-          {activeTab === 'recent' && (
-            <>
-              {/* Dropzone Area */}
-              <div
-                onDragOver={handleDragOver}
-                onDragLeave={handleDragLeave}
-                onDrop={handleDrop}
-                onClick={triggerBrowse}
-                className={`relative border border-dashed rounded-[22px] p-8 md:p-10 lg:p-12 text-center transition-all cursor-pointer select-none shadow-[0_18px_50px_rgba(23,32,51,0.08)] ${
-                  isShaking ? 'shake border-red-400 bg-red-50/20' : ''
-                } ${
-                  isDragging
-                    ? 'border-[#4f7db8] bg-[#edf4ff] scale-[1.01]'
-                    : 'border-[#b9c6d8] hover:border-[#7e9bc1] bg-white hover:bg-[#fbfdff]'
-                }`}
+          {activeTab === 'chat' && (
+            <section className="mb-6 rounded-[22px] border border-[#dce4ef] bg-white p-4 md:p-5 shadow-[0_16px_40px_rgba(23,32,51,0.07)]">
+              <label
+                htmlFor="task-prompt"
+                className="mb-2 block text-[11px] font-semibold uppercase tracking-[0.12em] text-[#7d899b]"
               >
-                {isUploading ? (
-                  <div className="py-4">
-                    <Loader2 className="w-12 h-12 text-emerald-600 animate-spin mx-auto mb-3" />
-                    <h3 className="text-[16px] font-bold text-slate-800">
-                      Saving files into MongoDB...
-                    </h3>
-                    <p className="text-[12px] text-slate-400 mt-1">
-                      Storing metadata and binary content in database
-                    </p>
-                  </div>
-                ) : (
-                  <>
-                    {/* Cloud Upload Icon */}
-                    <div className="w-14 h-14 mx-auto mb-5 flex items-center justify-center rounded-2xl border border-[#dae3ef] bg-[#eef4fb] text-[#4f7097]">
-                      <svg
-                        className="w-12 h-12 stroke-[1.6]"
-                        viewBox="0 0 24 24"
-                        fill="none"
-                        stroke="currentColor"
-                      >
-                        <path
-                          d="M17.5 19H9a7 7 0 1 1 6.71-9h1.79a4.5 4.5 0 1 1 0 9Z"
-                          strokeLinecap="round"
-                          strokeLinejoin="round"
-                        />
-                        <path
-                          d="M12 12v6m0-6 2.5 2.5M12 12 9.5 14.5"
-                          strokeLinecap="round"
-                          strokeLinejoin="round"
-                        />
-                      </svg>
-                    </div>
-
-                    {/* Text */}
-                    <h3 className="text-[17px] font-bold text-[#172033] mb-1.5">
-                      Drag and drop your files here
-                    </h3>
-                    <p className="text-[13px] text-[#85877f] mb-5">
-                      or{' '}
-                      <span className="text-[#3d638f] font-semibold underline underline-offset-4">
-                        browse files
-                      </span>{' '}
-                      from your computer
-                    </p>
-
-                    {/* Badge: Documents only */}
-                    <div className="inline-flex items-center justify-center mb-3">
-                      <span className="bg-[#edf4ff] text-[#4f7097] text-[11px] font-semibold px-3 py-1.5 rounded-full border border-[#d8e5f5]">
-                        Documents only
-                      </span>
-                    </div>
-
-                    {/* Allowed formats subtext */}
-                    <p className="text-[11.5px] font-medium text-slate-400 tracking-wider">
-                      PDF · DOC · DOCX · TXT · MD · IPYNB · CSV · JSON
-                    </p>
-                  </>
-                )}
-              </div>
-
-              {/* Footer warning text under dashed area */}
-              <p className="text-[11.5px] text-slate-400 mt-3 text-left">
-                Supported files only. Images and videos are rejected. Files are saved in MongoDB.
-              </p>
-
-              {/* List of currently uploaded files if any */}
-              {uploadedFiles.length > 0 && (
-                <div className="mt-6 pt-5 border-t border-[#e5e6df]">
-                  <div className="flex items-center justify-between mb-3">
-                    <div className="flex items-center gap-2">
-                      <h4 className="text-[13px] font-bold text-slate-800">
-                        Saved in MongoDB ({uploadedFiles.length})
-                      </h4>
-                      <span className="text-[10px] text-[#526783] bg-[#edf4ff] px-2 py-1 rounded-full font-medium border border-[#d8e5f5]">
-                        Persistent
-                      </span>
-                    </div>
-                    <button
-                      onClick={handleClearAll}
-                      className="text-[11px] text-slate-400 hover:text-red-500 transition-colors"
-                    >
-                      Clear all from DB
-                    </button>
-                  </div>
-
-                  <div className="space-y-2 max-h-[200px] overflow-y-auto pr-1">
-                    {uploadedFiles.map((file) => (
-                      <div
-                        key={file.id}
-                        className="flex items-center justify-between p-3 rounded-xl bg-white border border-[#e8e9e3] hover:border-[#d8dad1] transition-all"
-                      >
-                        <div className="flex items-center gap-3 truncate">
-                          {renderFileIcon(file.type)}
-                          <div className="truncate">
-                            <p className="text-[13px] font-semibold text-slate-800 truncate">
-                              {file.name}
-                            </p>
-                            <p className="text-[11px] text-slate-400">
-                              {file.size} · {file.date}
-                            </p>
-                          </div>
-                        </div>
-
-                        <div className="flex items-center gap-2">
-                          <span className="text-[10.5px] font-medium uppercase px-2 py-0.5 rounded-md bg-emerald-50 text-emerald-700 border border-emerald-200 hidden sm:inline-block">
-                            {file.status || 'Ready for Agent'}
-                          </span>
-                          <button
-                            onClick={(e) => {
-                              e.stopPropagation();
-                              handleDownload(file.id);
-                            }}
-                            className="p-1.5 text-slate-400 hover:text-slate-700 transition-colors rounded-md hover:bg-slate-200/50"
-                            title="Download from MongoDB"
-                          >
-                            <Download className="w-3.5 h-3.5" />
-                          </button>
-                          <button
-                            onClick={(e) => {
-                              e.stopPropagation();
-                              handleDeleteFile(file.id, file.name);
-                            }}
-                            className="p-1.5 text-slate-400 hover:text-red-500 transition-colors rounded-md hover:bg-red-50"
-                            title="Delete from MongoDB"
-                          >
-                            <Trash2 className="w-3.5 h-3.5" />
-                          </button>
-                        </div>
-                      </div>
-                    ))}
-                  </div>
+                Your prompt
+              </label>
+              <textarea
+                id="task-prompt"
+                value={promptText}
+                onChange={(event) => setPromptText(event.target.value)}
+                placeholder="Describe what you'd like to do with your files..."
+                rows={3}
+                className="w-full resize-none bg-transparent px-0 py-1 text-[14px] leading-6 text-[#172033] placeholder:text-[#a0a9b7] focus:outline-none"
+              />
+              <div className="mt-3 flex flex-wrap items-center justify-between gap-3 border-t border-[#edf0f4] pt-3">
+                <div className="flex items-center gap-2">
+                  <button
+                    type="button"
+                    onClick={triggerBrowse}
+                    disabled={isUploading}
+                    className="inline-flex items-center gap-2 rounded-lg px-3 py-2 text-[12px] font-medium text-[#68768b] transition-colors hover:bg-[#f3f6fa] hover:text-[#263b5b] disabled:cursor-wait disabled:opacity-60"
+                    aria-label="Upload files"
+                  >
+                    {isUploading ? <Loader2 className="h-4 w-4 animate-spin" /> : <Paperclip className="h-4 w-4" />}
+                    {isUploading ? 'Uploading...' : 'Add files'}
+                  </button>
+                  <button
+                    type="button"
+                    onClick={toggleVoiceRecording}
+                    className={`inline-flex items-center gap-2 rounded-lg px-3 py-2 text-[12px] font-medium transition-colors ${
+                      isRecording
+                        ? 'bg-[#fff0f0] text-[#b74747] hover:bg-[#ffe7e7]'
+                        : 'text-[#68768b] hover:bg-[#f3f6fa] hover:text-[#263b5b]'
+                    }`}
+                    aria-label={isRecording ? 'Stop voice dictation' : 'Start voice dictation'}
+                    aria-pressed={isRecording}
+                  >
+                    {isRecording ? <MicOff className="h-4 w-4" /> : <Mic className="h-4 w-4" />}
+                    {isRecording ? 'Stop dictation' : 'Record'}
+                    {isRecording && <span className="h-2 w-2 animate-pulse rounded-full bg-[#c75151]" />}
+                  </button>
                 </div>
-              )}
-            </>
+                <button
+                  type="button"
+                  disabled
+                  title="Connect an AI agent to enable prompt submission"
+                  className="inline-flex cursor-not-allowed items-center gap-2 rounded-xl bg-[#172033] px-4 py-2.5 text-[12px] font-semibold text-white opacity-45"
+                >
+                  <Send className="h-3.5 w-3.5" />
+                  Send prompt
+                </button>
+              </div>
+            </section>
           )}
 
           {/* TAB CONTENT: LIBRARY (ALL FILES IN MONGODB) */}
@@ -689,6 +592,15 @@ export default function App() {
                   onChange={(e) => setSearchQuery(e.target.value)}
                   className="flex-1 px-4 py-3 text-[13px] bg-white border border-[#d8e0ea] rounded-xl focus:outline-none focus:ring-2 focus:ring-[#4f7db8]/10 focus:border-[#7e9bc1]"
                 />
+                <button
+                  onClick={handleClearAll}
+                  disabled={uploadedFiles.length === 0}
+                  className="flex items-center gap-1.5 rounded-xl border border-[#e4e8ef] bg-white px-3 py-3 text-[12px] font-semibold text-[#788397] transition-colors hover:border-[#f0d7d7] hover:bg-[#fff8f8] hover:text-[#b74747] disabled:cursor-not-allowed disabled:opacity-40"
+                  title="Clear all saved files"
+                >
+                  <Trash2 className="h-3.5 w-3.5" />
+                  <span className="hidden sm:inline">Clear all</span>
+                </button>
                 <button
                   onClick={fetchFiles}
                   className="flex items-center gap-1.5 px-4 py-3 text-[12px] font-semibold bg-[#172033] hover:bg-[#26324a] text-white rounded-xl transition-colors"
