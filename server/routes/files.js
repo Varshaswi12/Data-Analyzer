@@ -5,6 +5,7 @@ import fs from 'fs';
 import { fileURLToPath } from 'url';
 import mongoose from 'mongoose';
 import File from '../models/File.js';
+import { extractDocument } from '../services/extractor.js';
 
 const router = express.Router();
 
@@ -66,6 +67,8 @@ const formatFileDoc = (doc) => {
     sizeBytes: doc.size,
     mimeType: doc.mimeType,
     status: doc.status,
+    pageCount: doc.pageCount || 0,
+    extractionStatus: doc.extractionStatus || 'pending',
     createdAt: doc.createdAt,
     date: new Date(doc.createdAt).toLocaleDateString('en-US', {
       month: 'short',
@@ -78,7 +81,7 @@ const formatFileDoc = (doc) => {
 
 /**
  * GET /api/files
- * Returns all saved files from MongoDB (excluding heavy buffer data)
+ * Returns all saved files from MongoDB (excluding heavy buffer and raw text data)
  */
 router.get('/', async (req, res) => {
   try {
@@ -91,7 +94,9 @@ router.get('/', async (req, res) => {
       });
     }
 
-    const files = await File.find().sort({ createdAt: -1 });
+    const files = await File.find()
+      .select('-data -extractedText -pages')
+      .sort({ createdAt: -1 });
     const formatted = files.map(formatFileDoc);
     res.json({
       success: true,
@@ -110,7 +115,7 @@ router.get('/', async (req, res) => {
 
 /**
  * POST /api/files/upload
- * Saves uploaded files into MongoDB and uploads folder
+ * Extracts text/tables/page anchors and saves uploaded files into MongoDB
  */
 router.post('/upload', upload.array('files', 20), async (req, res) => {
   try {
@@ -143,7 +148,35 @@ router.post('/upload', upload.array('files', 20), async (req, res) => {
         console.warn('Could not save disk copy, proceeding with MongoDB:', err.message);
       }
 
-      // Save complete record into MongoDB including binary file data
+      // Step 2: Extract text, tables, and page anchors from uploadedFile.buffer
+      let extractionData = {
+        extractedText: '',
+        pages: [],
+        pageCount: 0,
+        extractionStatus: 'pending',
+        extractionError: null
+      };
+
+      try {
+        const extracted = await extractDocument(
+          uploadedFile.buffer,
+          uploadedFile.originalname,
+          ext
+        );
+        extractionData = {
+          extractedText: extracted.extractedText,
+          pages: extracted.pages,
+          pageCount: extracted.pageCount,
+          extractionStatus: 'completed',
+          extractionError: null
+        };
+      } catch (extractErr) {
+        console.error(`Extraction failed for ${uploadedFile.originalname}:`, extractErr.message);
+        extractionData.extractionStatus = 'failed';
+        extractionData.extractionError = extractErr.message;
+      }
+
+      // Save complete record into MongoDB including binary file data & extracted content
       const newFile = new File({
         originalName: uploadedFile.originalname,
         storedName: safeStoredName,
@@ -153,7 +186,8 @@ router.post('/upload', upload.array('files', 20), async (req, res) => {
         formattedSize: formatFileSize(uploadedFile.size),
         data: uploadedFile.buffer,
         filePath: diskPath,
-        status: 'Ready for Agent'
+        status: 'Ready for Agent',
+        ...extractionData
       });
 
       const saved = await newFile.save();
@@ -162,7 +196,7 @@ router.post('/upload', upload.array('files', 20), async (req, res) => {
 
     res.status(201).json({
       success: true,
-      message: `Successfully saved ${savedFiles.length} file(s) to MongoDB!`,
+      message: `Successfully saved and extracted ${savedFiles.length} file(s) to MongoDB!`,
       files: savedFiles
     });
   } catch (error) {
@@ -175,12 +209,30 @@ router.post('/upload', upload.array('files', 20), async (req, res) => {
 });
 
 /**
+ * GET /api/files/:id/extracted
+ * Inspect extracted text, tables, and page anchors for a file
+ */
+router.get('/:id/extracted', async (req, res) => {
+  try {
+    const file = await File.findById(req.params.id).select(
+      'originalName extension pageCount extractionStatus extractionError pages extractedText'
+    );
+    if (!file) {
+      return res.status(404).json({ success: false, message: 'File not found' });
+    }
+    res.json({ success: true, file });
+  } catch (error) {
+    res.status(500).json({ success: false, message: error.message });
+  }
+});
+
+/**
  * GET /api/files/:id
  * Retrieve file metadata
  */
 router.get('/:id', async (req, res) => {
   try {
-    const file = await File.findById(req.params.id);
+    const file = await File.findById(req.params.id).select('-data -extractedText -pages');
     if (!file) {
       return res.status(404).json({ success: false, message: 'File not found' });
     }
@@ -228,7 +280,6 @@ router.delete('/:id', async (req, res) => {
       return res.status(404).json({ success: false, message: 'File not found' });
     }
 
-    // Try removing disk copy if present
     if (file.filePath && fs.existsSync(file.filePath)) {
       try {
         fs.unlinkSync(file.filePath);

@@ -1,53 +1,39 @@
 import mongoose from 'mongoose';
 
-const fileSchema = new mongoose.Schema(
+const pageAnchorSchema = new mongoose.Schema(
   {
-    originalName: {
-      type: String,
-      required: true,
-      trim: true
-    },
-    storedName: {
-      type: String,
-      required: true,
-      trim: true
-    },
-    extension: {
-      type: String,
-      required: true,
-      lowercase: true,
-      trim: true
-    },
-    mimeType: {
-      type: String,
-      required: true
-    },
-    size: {
-      type: Number,
-      required: true
-    },
-    formattedSize: {
-      type: String,
-      required: true
-    },
-    // Binary file data stored directly inside MongoDB
-    data: {
-      type: Buffer,
-      select: false // Excluded by default in queries for performance
-    },
-    filePath: {
-      type: String,
-      default: ''
-    },
-    status: {
-      type: String,
-      default: 'Ready for Agent'
-    }
+    pageNumber: { type: Number, required: true },
+    label: { type: String, default: '' },
+    text: { type: String, default: '' },
+    tables: { type: Array, default: [] }
   },
-  {
-    timestamps: true
-  }
+  { _id: false }
 );
 
-export const File = mongoose.model('File', fileSchema);
-export default File;
+const fileSchema = new mongoose.Schema(
+  {
+    originalName: { type: String, required: true },
+    storedName: { type: String, required: true },
+    extension: { type: String, required: true },
+    mimeType: { type: String, required: true },
+    size: { type: Number, required: true },
+    formattedSize: { type: String, required: true },
+    data: { type: Buffer, select: false },
+    filePath: { type: String },
+    status: { type: String, default: 'Ready for Agent' },
+
+    // Step 2: Extracted Content & Page Anchors
+    extractedText: { type: String, default: '' },
+    pages: { type: [pageAnchorSchema], default: [] },
+    pageCount: { type: Number, default: 0 },
+    extractionStatus: {
+      type: String,
+      enum: ['pending', 'completed', 'failed'],
+      default: 'pending'
+    },
+    extractionError: { type: String, default: null }
+  },
+  { timestamps: true }
+);
+
+export default mongoose.model('File', fileSchema);
