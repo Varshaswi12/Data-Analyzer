@@ -6,22 +6,19 @@ import { fileURLToPath } from 'url';
 import mongoose from 'mongoose';
 import { connectDB } from './db.js';
 import filesRouter from './routes/files.js';
+import chatRouter from './routes/chat.js';
 
-// Resolve project root .env
 const __filename = fileURLToPath(import.meta.url);
 const __dirname = path.dirname(__filename);
 dotenv.config({ path: path.resolve(__dirname, '../.env') });
 
 const app = express();
 const PORT = process.env.PORT || 5000;
-const MONGODB_URI = process.env.MONGODB_URI || 'mongodb://127.0.0.1:27017/filespace';
 
-// Middleware
 app.use(cors());
 app.use(express.json());
 app.use(express.urlencoded({ extended: true }));
 
-// Health and DB connection status
 app.get('/api/health', (req, res) => {
   const isConnected = mongoose.connection.readyState === 1;
   res.json({
@@ -37,10 +34,9 @@ app.get('/api/health', (req, res) => {
   });
 });
 
-// Mount File Routes
 app.use('/api/files', filesRouter);
+app.use('/api/chat', chatRouter);
 
-// Global Error Handler
 app.use((err, req, res, next) => {
   console.error('[Server Error]', err);
   res.status(err.status || 500).json({
@@ -49,7 +45,6 @@ app.use((err, req, res, next) => {
   });
 });
 
-// Start Server & Connect Database
 async function startServer() {
   try {
     await connectDB();

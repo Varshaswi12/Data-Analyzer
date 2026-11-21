@@ -21,23 +21,27 @@ import {
 
 // List of allowed document and dataset extensions
 const ALLOWED_EXTENSIONS = [
-  // Document formats
   'pdf', 'doc', 'docx', 'txt', 'md', 'rtf', 'odt',
-  // Notebook & Code
   'ipynb', 'py', 'r',
-  // Dataset formats
   'csv', 'tsv', 'xlsx', 'xls', 'json', 'parquet', 'xml'
 ];
 
 export default function App() {
   const [uploadedFiles, setUploadedFiles] = useState([]);
-  const [isUploading, setIsUploading] = useState(false);
+  const [stagedFiles, setStagedFiles] = useState([]);
+  const [isSubmitting, setIsSubmitting] = useState(false);
   const [errorMessage, setErrorMessage] = useState(null);
   const [successMessage, setSuccessMessage] = useState(null);
   const [activeTab, setActiveTab] = useState('chat');
   const [searchQuery, setSearchQuery] = useState('');
   const [promptText, setPromptText] = useState('');
   const [isRecording, setIsRecording] = useState(false);
+
+  // Conversation & Agent State
+  const [conversations, setConversations] = useState([]);
+  const [activeConversationId, setActiveConversationId] = useState(null);
+  const [messages, setMessages] = useState([]);
+
   const [dbStatus, setDbStatus] = useState({
     connected: false,
     checking: true,
@@ -48,10 +52,15 @@ export default function App() {
 
   const fileInputRef = useRef(null);
   const speechRecognitionRef = useRef(null);
+  const chatEndRef = useRef(null);
 
   useEffect(() => () => {
     speechRecognitionRef.current?.stop();
   }, []);
+
+  useEffect(() => {
+    chatEndRef.current?.scrollIntoView({ behavior: 'smooth' });
+  }, [messages, isSubmitting]);
 
   const toggleVoiceRecording = () => {
     if (isRecording) {
@@ -101,12 +110,10 @@ export default function App() {
     }
   };
 
-  // Helper to extract file extension
   const getFileExtension = (filename) => {
     return filename.slice((filename.lastIndexOf('.') - 1 >>> 0) + 2).toLowerCase();
   };
 
-  // Fetch health and database status
   const checkHealth = async () => {
     try {
       const res = await fetch('/api/health');
@@ -127,7 +134,6 @@ export default function App() {
     }
   };
 
-  // Fetch saved files from MongoDB
   const fetchFiles = async () => {
     try {
       const res = await fetch('/api/files');
@@ -142,17 +148,32 @@ export default function App() {
     }
   };
 
+  const fetchConversations = async () => {
+    try {
+      const res = await fetch('/api/chat');
+      if (res.ok) {
+        const data = await res.json();
+        if (data.success && Array.isArray(data.conversations)) {
+          setConversations(data.conversations);
+        }
+      }
+    } catch {
+      // Chat route may not be mounted yet until server/index.js is updated
+    }
+  };
+
   useEffect(() => {
     checkHealth();
     fetchFiles();
+    fetchConversations();
   }, []);
 
-  // File Validation & MongoDB Upload
-  const validateAndProcessFiles = async (files) => {
+  // Validate selected files and stage them (do NOT upload until prompt is submitted)
+  const handleStageFiles = (files) => {
     if (!files || files.length === 0) return;
 
-    let rejectedFiles = [];
-    let acceptedFiles = [];
+    const rejectedFiles = [];
+    const acceptedFiles = [];
 
     Array.from(files).forEach((file) => {
       const ext = getFileExtension(file.name);
@@ -165,52 +186,34 @@ export default function App() {
 
     if (rejectedFiles.length > 0) {
       setErrorMessage(
-        `Invalid input: Enter only document or dataset files (PDF, DOC, DOCX, IPYNB, CSV, TXT, MD, etc.). Images, videos, and unsupported formats are not allowed.`
+        'Invalid input: Enter only document or dataset files (PDF, DOC, DOCX, IPYNB, CSV, TXT, MD, etc.). Images, videos, and unsupported formats are not allowed.'
       );
-      setSuccessMessage(null);
+    } else {
+      setErrorMessage(null);
     }
 
     if (acceptedFiles.length > 0) {
-      try {
-        setIsUploading(true);
-        const formData = new FormData();
-        acceptedFiles.forEach((file) => {
-          formData.append('files', file);
-        });
-
-        const res = await fetch('/api/files/upload', {
-          method: 'POST',
-          body: formData
-        });
-
-        const result = await res.json();
-
-        if (res.ok && result.success) {
-          setSuccessMessage(
-            `Successfully uploaded ${result.files.length} file${
-              result.files.length > 1 ? 's' : ''
-            } and saved to MongoDB!`
-          );
-          if (rejectedFiles.length === 0) {
-            setErrorMessage(null);
-          }
-          await fetchFiles();
-          await checkHealth();
-        } else {
-          setErrorMessage(result.message || 'Failed to save files to MongoDB.');
-        }
-      } catch (err) {
-        console.error('Upload error:', err);
-        setErrorMessage(`Server connection error: Unable to reach MongoDB API backend.`);
-      } finally {
-        setIsUploading(false);
+      setStagedFiles((prev) => {
+        const existingNames = new Set(prev.map((f) => `${f.name}-${f.size}`));
+        const uniqueNew = acceptedFiles.filter((f) => !existingNames.has(`${f.name}-${f.size}`));
+        return [...prev, ...uniqueNew];
+      });
+      setActiveTab('chat');
+      if (!promptText.trim()) {
+        setSuccessMessage(
+          `${acceptedFiles.length} file(s) attached. Type what you want to generate in the prompt box and press Enter.`
+        );
       }
     }
   };
 
+  const removeStagedFile = (indexToRemove) => {
+    setStagedFiles((prev) => prev.filter((_, idx) => idx !== indexToRemove));
+  };
+
   const handleFileInputChange = (e) => {
     if (e.target.files && e.target.files.length > 0) {
-      validateAndProcessFiles(e.target.files);
+      handleStageFiles(e.target.files);
       e.target.value = '';
     }
   };
@@ -221,12 +224,127 @@ export default function App() {
     }
   };
 
-  // Delete single file from MongoDB
+  // Submit prompt + any staged files (triggered by Enter key or Send prompt button)
+  const handleSubmitWorkflow = async () => {
+    const trimmedPrompt = promptText.trim();
+
+    if (!trimmedPrompt) {
+      setErrorMessage('Prompt is required: Please describe what you want to generate or analyze before submitting.');
+      return;
+    }
+
+    if (isSubmitting) return;
+
+    try {
+      setIsSubmitting(true);
+      setErrorMessage(null);
+      setSuccessMessage(null);
+
+      let newlyUploadedIds = [];
+
+      // 1. Upload staged files to MongoDB first (only now that prompt is provided)
+      if (stagedFiles.length > 0) {
+        const formData = new FormData();
+        stagedFiles.forEach((file) => {
+          formData.append('files', file);
+        });
+
+        const uploadRes = await fetch('/api/files/upload', {
+          method: 'POST',
+          body: formData
+        });
+        const uploadResult = await uploadRes.json();
+
+        if (!uploadRes.ok || !uploadResult.success) {
+          throw new Error(uploadResult.message || 'Failed to upload attached files to MongoDB.');
+        }
+
+        newlyUploadedIds = (uploadResult.files || []).map((f) => f.id);
+        setStagedFiles([]);
+        await fetchFiles();
+        await checkHealth();
+      }
+
+      // Optimistically render user message in chat
+      const userMsg = {
+        role: 'user',
+        content: trimmedPrompt,
+        attachedNames: stagedFiles.map((f) => f.name)
+      };
+      setMessages((prev) => [...prev, userMsg]);
+      setPromptText('');
+
+      // 2. Send prompt + fileIds to backend AI Agent (/api/chat)
+      const chatRes = await fetch('/api/chat', {
+        method: 'POST',
+        headers: { 'Content-Type': 'application/json' },
+        body: JSON.stringify({
+          prompt: trimmedPrompt,
+          conversationId: activeConversationId,
+          fileIds: newlyUploadedIds
+        })
+      });
+
+      const chatData = await chatRes.json();
+
+      if (!chatRes.ok || !chatData.success) {
+        throw new Error(chatData.message || 'Agent failed to process your prompt.');
+      }
+
+      if (chatData.conversation?._id) {
+        setActiveConversationId(chatData.conversation._id);
+      }
+
+      if (Array.isArray(chatData.conversation?.messages)) {
+        setMessages(chatData.conversation.messages);
+      } else if (chatData.reply) {
+        setMessages((prev) => [...prev, { role: 'assistant', content: chatData.reply, workflowMeta: chatData.meta }]);
+      }
+
+      await fetchConversations();
+    } catch (err) {
+      console.error('Workflow submission error:', err);
+      setErrorMessage(err.message || 'Unable to reach backend server.');
+    } finally {
+      setIsSubmitting(false);
+    }
+  };
+
+  // Submit on Enter (allow Shift+Enter for new lines)
+  const handlePromptKeyDown = (e) => {
+    if (e.key === 'Enter' && !e.shiftKey) {
+      e.preventDefault();
+      handleSubmitWorkflow();
+    }
+  };
+
+  const handleLoadConversation = async (id) => {
+    try {
+      const res = await fetch(`/api/chat/${id}`);
+      const data = await res.json();
+      if (res.ok && data.success && data.conversation) {
+        setActiveConversationId(data.conversation._id);
+        setMessages(data.conversation.messages || []);
+        setActiveTab('chat');
+      }
+    } catch {
+      setErrorMessage('Failed to load conversation history.');
+    }
+  };
+
+  const handleNewChat = () => {
+    setActiveConversationId(null);
+    setMessages([]);
+    setPromptText('');
+    setStagedFiles([]);
+    setErrorMessage(null);
+    setSuccessMessage(null);
+    setActiveTab('chat');
+  };
+
   const handleDeleteFile = async (id, name) => {
     try {
-      const res = await fetch(`/api/files/${id}`, {
-        method: 'DELETE'
-      });
+      const res = await fetch(`/api/files/${id}`, { method: 'DELETE' });
       const data = await res.json();
       if (res.ok && data.success) {
         setUploadedFiles((prev) => prev.filter((f) => f.id !== id));
@@ -239,15 +357,12 @@ export default function App() {
     }
   };
 
-  // Clear all files from MongoDB
   const handleClearAll = async () => {
     if (uploadedFiles.length === 0) return;
     if (!window.confirm('Are you sure you want to delete all saved files from MongoDB?')) return;
 
     try {
-      const res = await fetch('/api/files', {
-        method: 'DELETE'
-      });
+      const res = await fetch('/api/files', { method: 'DELETE' });
       const data = await res.json();
       if (res.ok && data.success) {
         setUploadedFiles([]);
@@ -260,12 +375,10 @@ export default function App() {
     }
   };
 
-  // Download file from MongoDB
   const handleDownload = (id) => {
     window.open(`/api/files/${id}/download`, '_blank');
   };
 
-  // Helper to render file icon by type
   const renderFileIcon = (type) => {
     const ext = (type || '').toLowerCase();
     if (ext === 'pdf') {
@@ -306,10 +419,11 @@ export default function App() {
     return <FileText className="w-4 h-4 text-slate-500" />;
   };
 
-  // Filtered files for Library search
   const filteredFiles = uploadedFiles.filter((f) =>
     f.name.toLowerCase().includes(searchQuery.toLowerCase())
   );
+
+  const canSubmit = promptText.trim().length > 0 && !isSubmitting;
 
   return (
     <div className="h-screen w-full bg-[#eef1f5] flex flex-col md:flex-row overflow-hidden">
@@ -327,18 +441,14 @@ export default function App() {
             </div>
           </div>
 
-          {/* + New upload button */}
+          {/* + New chat / attach files button */}
           <button
-            onClick={triggerBrowse}
-            disabled={isUploading}
+            onClick={handleNewChat}
+            disabled={isSubmitting}
             className="w-full bg-[#172033] hover:bg-[#26324a] transition-all text-white text-[13px] font-semibold py-3 px-4 rounded-xl flex items-center justify-center gap-2 shadow-[0_10px_24px_rgba(23,32,51,0.18)] cursor-pointer mb-7 disabled:opacity-50"
           >
-            {isUploading ? (
-              <Loader2 className="w-4 h-4 text-white animate-spin" />
-            ) : (
-              <Plus className="w-4 h-4 text-white stroke-[2.5]" />
-            )}
-            <span>{isUploading ? 'Uploading...' : 'Upload files'}</span>
+            <Plus className="w-4 h-4 text-white stroke-[2.5]" />
+            <span>New task</span>
           </button>
 
           {/* WORKSPACE Section */}
@@ -384,21 +494,38 @@ export default function App() {
             <p className="px-1 text-[11px] font-semibold uppercase tracking-wider text-slate-400">
               Chat history
             </p>
-            <div className="mt-3 rounded-xl border border-[#e4e9f0] bg-[#f7f9fc] px-3 py-4">
-              <div className="mb-2 flex h-8 w-8 items-center justify-center rounded-lg bg-white text-[#71839d] shadow-sm">
-                <MessageSquare className="h-4 w-4" />
+            {conversations.length === 0 ? (
+              <div className="mt-3 rounded-xl border border-[#e4e9f0] bg-[#f7f9fc] px-3 py-4">
+                <div className="mb-2 flex h-8 w-8 items-center justify-center rounded-lg bg-white text-[#71839d] shadow-sm">
+                  <MessageSquare className="h-4 w-4" />
+                </div>
+                <p className="text-[12px] font-semibold text-[#526078]">No conversations yet</p>
+                <p className="mt-1 text-[10px] leading-4 text-[#929cac]">
+                  Your recent conversations will appear here.
+                </p>
               </div>
-              <p className="text-[12px] font-semibold text-[#526078]">No conversations yet</p>
-              <p className="mt-1 text-[10px] leading-4 text-[#929cac]">
-                Your recent conversations will appear here.
-              </p>
-            </div>
+            ) : (
+              <div className="mt-2 space-y-1 max-h-48 overflow-y-auto">
+                {conversations.map((conv) => (
+                  <button
+                    key={conv._id}
+                    onClick={() => handleLoadConversation(conv._id)}
+                    className={`w-full text-left px-3 py-2 rounded-lg text-[12px] truncate transition-colors ${
+                      activeConversationId === conv._id
+                        ? 'bg-[#e9eef6] text-[#172033] font-semibold'
+                        : 'text-[#68718a] hover:bg-[#f2f4f8]'
+                    }`}
+                  >
+                    {conv.title}
+                  </button>
+                ))}
+              </div>
+            )}
           </section>
         </div>
 
         {/* Database & User Badge */}
         <div className="pt-4 border-t border-[#e1e6ee] mt-6 space-y-3">
-          {/* MongoDB Connection Status Indicator */}
           <div
             className={`flex items-center gap-2 px-2.5 py-1.5 rounded-xl border text-[11px] font-medium transition-colors ${
               dbStatus.connected
@@ -449,12 +576,11 @@ export default function App() {
               </h2>
               <p className="text-[13px] text-[#788397] mt-1.5">
                 {activeTab === 'chat'
-                  ? 'Add documents and describe what you want to explore.'
+                  ? 'Describe what you want to generate, attach files if needed, and press Enter.'
                   : `Manage and download all ${uploadedFiles.length} file(s) saved in MongoDB.`}
               </p>
             </div>
 
-            {/* Database quick status pill */}
             <div className="flex items-center gap-2 shrink-0">
               <span
                 className={`inline-flex items-center gap-1.5 px-3 py-1 rounded-full text-[11px] font-semibold ${
@@ -479,7 +605,7 @@ export default function App() {
 
           {/* Error Notification Alert Banner */}
           {errorMessage && (
-            <div className="mb-4 bg-red-50 border border-red-200 text-red-700 px-4 py-3 rounded-2xl flex items-start justify-between shadow-xs animate-in fade-in duration-200">
+            <div className="mb-4 bg-red-50 border border-red-200 text-red-700 px-4 py-3 rounded-2xl flex items-start justify-between shadow-xs">
               <div className="flex items-start gap-2.5">
                 <AlertCircle className="w-5 h-5 text-red-500 shrink-0 mt-0.5" />
                 <div className="text-[13px] leading-relaxed">
@@ -500,7 +626,7 @@ export default function App() {
 
           {/* Success Alert Banner */}
           {successMessage && (
-            <div className="mb-4 bg-[#eef6ff] border border-[#d6e5f8] text-[#456486] px-4 py-3 rounded-2xl flex items-center justify-between shadow-sm animate-in fade-in duration-200">
+            <div className="mb-4 bg-[#eef6ff] border border-[#d6e5f8] text-[#456486] px-4 py-3 rounded-2xl flex items-center justify-between shadow-sm">
               <div className="flex items-center gap-2.5 text-[13px] font-medium">
                 <CheckCircle2 className="w-4 h-4 text-[#4f7db8] shrink-0" />
                 <span>{successMessage}</span>
@@ -525,60 +651,150 @@ export default function App() {
           />
 
           {activeTab === 'chat' && (
-            <section className="mb-6 rounded-[22px] border border-[#dce4ef] bg-white p-4 md:p-5 shadow-[0_16px_40px_rgba(23,32,51,0.07)]">
-              <label
-                htmlFor="task-prompt"
-                className="mb-2 block text-[11px] font-semibold uppercase tracking-[0.12em] text-[#7d899b]"
-              >
-                Your prompt
-              </label>
-              <textarea
-                id="task-prompt"
-                value={promptText}
-                onChange={(event) => setPromptText(event.target.value)}
-                placeholder="Describe what you'd like to do with your files..."
-                rows={3}
-                className="w-full resize-none bg-transparent px-0 py-1 text-[14px] leading-6 text-[#172033] placeholder:text-[#a0a9b7] focus:outline-none"
-              />
-              <div className="mt-3 flex flex-wrap items-center justify-between gap-3 border-t border-[#edf0f4] pt-3">
-                <div className="flex items-center gap-2">
-                  <button
-                    type="button"
-                    onClick={triggerBrowse}
-                    disabled={isUploading}
-                    className="inline-flex items-center gap-2 rounded-lg px-3 py-2 text-[12px] font-medium text-[#68768b] transition-colors hover:bg-[#f3f6fa] hover:text-[#263b5b] disabled:cursor-wait disabled:opacity-60"
-                    aria-label="Upload files"
+            <div className="flex-1 flex flex-col justify-between gap-4">
+              {/* Conversation Messages Feed */}
+              {messages.length > 0 && (
+                <div className="space-y-4 mb-4 max-h-[52vh] overflow-y-auto pr-1">
+                  {messages.map((msg, index) => (
+                    <div
+                      key={index}
+                      className={`rounded-2xl p-4 md:p-5 ${
+                        msg.role === 'user'
+                          ? 'bg-[#172033] text-white ml-auto max-w-2xl shadow-sm'
+                          : 'bg-white border border-[#dce4ef] text-[#172033] mr-auto max-w-3xl shadow-[0_8px_24px_rgba(23,32,51,0.05)]'
+                      }`}
+                    >
+                      <div className="text-[10px] font-semibold uppercase tracking-wider opacity-60 mb-1.5">
+                        {msg.role === 'user' ? 'You' : 'FileSpace Agent'}
+                      </div>
+                      <div className="text-[14px] leading-relaxed whitespace-pre-wrap">
+                        {msg.content}
+                      </div>
+                      {msg.workflowMeta?.citations?.length > 0 && (
+                        <div className="mt-3 pt-2.5 border-t border-slate-100 flex flex-wrap gap-1.5">
+                          {msg.workflowMeta.citations.map((cite, cIdx) => (
+                            <span
+                              key={cIdx}
+                              className="text-[10px] font-medium bg-[#eef4fc] text-[#42628b] px-2 py-0.5 rounded-md"
+                            >
+                              {cite}
+                            </span>
+                          ))}
+                        </div>
+                      )}
+                    </div>
+                  ))}
+                  {isSubmitting && (
+                    <div className="bg-white border border-[#dce4ef] text-[#526783] rounded-2xl p-4 max-w-md flex items-center gap-2.5 text-[13px]">
+                      <Loader2 className="w-4 h-4 animate-spin text-[#4f7db8]" />
+                      <span>Extracting documents, planning & validating response...</span>
+                    </div>
+                  )}
+                  <div ref={chatEndRef} />
+                </div>
+              )}
+
+              {/* Prompt Input Box (Prompt Required + Enter to Submit) */}
+              <section className="mb-6 rounded-[22px] border border-[#dce4ef] bg-white p-4 md:p-5 shadow-[0_16px_40px_rgba(23,32,51,0.07)]">
+                <div className="flex items-center justify-between mb-2">
+                  <label
+                    htmlFor="task-prompt"
+                    className="block text-[11px] font-semibold uppercase tracking-[0.12em] text-[#7d899b]"
                   >
-                    {isUploading ? <Loader2 className="h-4 w-4 animate-spin" /> : <Paperclip className="h-4 w-4" />}
-                    {isUploading ? 'Uploading...' : 'Add files'}
-                  </button>
+                    Your prompt <span className="text-red-500">*</span>
+                  </label>
+                  <span className="text-[11px] text-[#98a3b3]">
+                    Press <strong>Enter</strong> to submit · <strong>Shift + Enter</strong> for new line
+                  </span>
+                </div>
+
+                {/* Staged / Attached File Chips (Pending Prompt Submission) */}
+                {stagedFiles.length > 0 && (
+                  <div className="mb-3 flex flex-wrap gap-2">
+                    {stagedFiles.map((file, idx) => (
+                      <span
+                        key={`${file.name}-${idx}`}
+                        className="inline-flex items-center gap-1.5 rounded-lg bg-[#eef4fc] border border-[#d6e4f7] px-2.5 py-1 text-[11px] font-medium text-[#2c4669]"
+                      >
+                        <FileText className="w-3.5 h-3.5 text-[#4f7db8]" />
+                        <span className="max-w-[180px] truncate">{file.name}</span>
+                        <button
+                          type="button"
+                          onClick={() => removeStagedFile(idx)}
+                          className="text-[#7891b2] hover:text-red-600 ml-0.5"
+                          title="Remove attached file"
+                        >
+                          <X className="w-3 h-3" />
+                        </button>
+                      </span>
+                    ))}
+                  </div>
+                )}
+
+                <textarea
+                  id="task-prompt"
+                  value={promptText}
+                  onChange={(event) => setPromptText(event.target.value)}
+                  onKeyDown={handlePromptKeyDown}
+                  placeholder="Required: Describe what you want to generate or analyze from your files..."
+                  rows={3}
+                  className="w-full resize-none bg-transparent px-0 py-1 text-[14px] leading-6 text-[#172033] placeholder:text-[#a0a9b7] focus:outline-none"
+                />
+
+                <div className="mt-3 flex flex-wrap items-center justify-between gap-3 border-t border-[#edf0f4] pt-3">
+                  <div className="flex items-center gap-2">
+                    <button
+                      type="button"
+                      onClick={triggerBrowse}
+                      disabled={isSubmitting}
+                      className="inline-flex items-center gap-2 rounded-lg px-3 py-2 text-[12px] font-medium text-[#68768b] transition-colors hover:bg-[#f3f6fa] hover:text-[#263b5b] disabled:opacity-50"
+                      aria-label="Attach files"
+                    >
+                      <Paperclip className="h-4 w-4" />
+                      {stagedFiles.length > 0 ? `Attach more (${stagedFiles.length})` : 'Add files'}
+                    </button>
+                    <button
+                      type="button"
+                      onClick={toggleVoiceRecording}
+                      className={`inline-flex items-center gap-2 rounded-lg px-3 py-2 text-[12px] font-medium transition-colors ${
+                        isRecording
+                          ? 'bg-[#fff0f0] text-[#b74747] hover:bg-[#ffe7e7]'
+                          : 'text-[#68768b] hover:bg-[#f3f6fa] hover:text-[#263b5b]'
+                      }`}
+                      aria-label={isRecording ? 'Stop voice dictation' : 'Start voice dictation'}
+                      aria-pressed={isRecording}
+                    >
+                      {isRecording ? <MicOff className="h-4 w-4" /> : <Mic className="h-4 w-4" />}
+                      {isRecording ? 'Stop dictation' : 'Record'}
+                      {isRecording && <span className="h-2 w-2 animate-pulse rounded-full bg-[#c75151]" />}
+                    </button>
+                  </div>
+
                   <button
                     type="button"
-                    onClick={toggleVoiceRecording}
-                    className={`inline-flex items-center gap-2 rounded-lg px-3 py-2 text-[12px] font-medium transition-colors ${
-                      isRecording
-                        ? 'bg-[#fff0f0] text-[#b74747] hover:bg-[#ffe7e7]'
-                        : 'text-[#68768b] hover:bg-[#f3f6fa] hover:text-[#263b5b]'
+                    onClick={handleSubmitWorkflow}
+                    disabled={!canSubmit}
+                    title={
+                      !promptText.trim()
+                        ? 'Type a prompt first to submit'
+                        : 'Submit prompt and attached files (Enter)'
+                    }
+                    className={`inline-flex items-center gap-2 rounded-xl bg-[#172033] px-4 py-2.5 text-[12px] font-semibold text-white transition-all ${
+                      canSubmit
+                        ? 'hover:bg-[#26324a] cursor-pointer shadow-sm'
+                        : 'cursor-not-allowed opacity-45'
                     }`}
-                    aria-label={isRecording ? 'Stop voice dictation' : 'Start voice dictation'}
-                    aria-pressed={isRecording}
                   >
-                    {isRecording ? <MicOff className="h-4 w-4" /> : <Mic className="h-4 w-4" />}
-                    {isRecording ? 'Stop dictation' : 'Record'}
-                    {isRecording && <span className="h-2 w-2 animate-pulse rounded-full bg-[#c75151]" />}
+                    {isSubmitting ? (
+                      <Loader2 className="h-3.5 w-3.5 animate-spin" />
+                    ) : (
+                      <Send className="h-3.5 w-3.5" />
+                    )}
+                    {isSubmitting ? 'Processing...' : 'Send prompt'}
                   </button>
                 </div>
-                <button
-                  type="button"
-                  disabled
-                  title="Connect an AI agent to enable prompt submission"
-                  className="inline-flex cursor-not-allowed items-center gap-2 rounded-xl bg-[#172033] px-4 py-2.5 text-[12px] font-semibold text-white opacity-45"
-                >
-                  <Send className="h-3.5 w-3.5" />
-                  Send prompt
-                </button>
-              </div>
-            </section>
+              </section>
+            </div>
           )}
 
           {/* TAB CONTENT: LIBRARY (ALL FILES IN MONGODB) */}
@@ -665,7 +881,6 @@ export default function App() {
             </div>
           )}
         </div>
-
       </main>
     </div>
   );
