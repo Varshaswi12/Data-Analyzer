@@ -39,11 +39,7 @@ export async function extractDocument(buffer, filename, extension) {
   }
 }
 
-/**
- * 1. PDF Extraction with per-page anchors ([Page 1], [Page 2], ...)
- */
 async function extractPdf(buffer) {
-  // Handle pdf-parse v2+ (PDFParse class)
   if (typeof pdfParseModule.PDFParse === 'function') {
     const parser = new pdfParseModule.PDFParse({ data: new Uint8Array(buffer) });
     const result = await parser.getText();
@@ -57,7 +53,6 @@ async function extractPdf(buffer) {
       tables: []
     }));
 
-    // Fallback if pages array was empty but full text exists
     if (pages.length === 0 && result.text) {
       pages.push({
         pageNumber: 1,
@@ -78,7 +73,6 @@ async function extractPdf(buffer) {
     };
   }
 
-  // Fallback for pdf-parse v1 (default function export)
   const pdfParse = pdfParseModule.default || pdfParseModule;
   const pages = [];
 
@@ -123,51 +117,72 @@ async function extractPdf(buffer) {
   };
 }
 
-/**
- * 2. DOCX Extraction (Text + Tables)
- */
 async function extractDocx(buffer) {
-  const rawResult = await mammoth.extractRawText({ buffer });
-  const htmlResult = await mammoth.convertToHtml({ buffer });
+  try {
+    const rawResult = await mammoth.extractRawText({ buffer });
+    const htmlResult = await mammoth.convertToHtml({ buffer });
 
-  const tables = [];
-  const tableMatches = htmlResult.value.match(/<table[\s\S]*?<\/table>/gi) || [];
+    const tables = [];
+    const tableMatches = htmlResult.value.match(/<table[\s\S]*?<\/table>/gi) || [];
 
-  tableMatches.forEach((tableHtml, idx) => {
-    const rows = [];
-    const trMatches = tableHtml.match(/<tr[\s\S]*?<\/tr>/gi) || [];
-    trMatches.forEach((tr) => {
-      const cells = [];
-      const cellMatches = tr.match(/<(td|th)[\s\S]*?<\/\1>/gi) || [];
-      cellMatches.forEach((cell) => {
-        cells.push(cell.replace(/<[^>]+>/g, '').trim());
+    tableMatches.forEach((tableHtml, idx) => {
+      const rows = [];
+      const trMatches = tableHtml.match(/<tr[\s\S]*?<\/tr>/gi) || [];
+      trMatches.forEach((tr) => {
+        const cells = [];
+        const cellMatches = tr.match(/<(td|th)[\s\S]*?<\/\1>/gi) || [];
+        cellMatches.forEach((cell) => {
+          cells.push(cell.replace(/<[^>]+>/g, '').trim());
+        });
+        if (cells.length > 0) rows.push(cells);
       });
-      if (cells.length > 0) rows.push(cells);
-    });
-    if (rows.length > 0) {
-      tables.push({ tableIndex: idx + 1, rows });
-    }
-  });
-
-  const cleanText = (rawResult.value || '').trim();
-
-  return {
-    extractedText: `[Document Section 1]\n${cleanText}`,
-    pages: [
-      {
-        pageNumber: 1,
-        label: 'Document Body',
-        text: cleanText,
-        tables
+      if (rows.length > 0) {
+        tables.push({ tableIndex: idx + 1, rows });
       }
-    ],
-    pageCount: 1
-  };
+    });
+
+    const cleanText = (rawResult.value || '').trim();
+
+    return {
+      extractedText: `[Document Section 1]\n${cleanText}`,
+      pages: [
+        {
+          pageNumber: 1,
+          label: 'Document Body',
+          text: cleanText,
+          tables
+        }
+      ],
+      pageCount: 1
+    };
+  } catch {
+    // Fallback for legacy Word 97-2003 binary .doc files
+    const utf16Matches = buffer.toString('utf16le').match(/[\x20-\x7E\r\n\t]{6,}/g) || [];
+    let cleanText = utf16Matches.join('\n').trim();
+
+    if (cleanText.length < 100) {
+      const latinMatches = buffer.toString('latin1').match(/[\x20-\x7E\r\n\t]{6,}/g) || [];
+      cleanText = latinMatches
+        .filter((s) => !/^(Root Entry|WordDocument|1Table|0Table|SummaryInformation)/.test(s.trim()))
+        .join('\n')
+        .trim();
+    }
+
+    return {
+      extractedText: `[Document Section 1]\n${cleanText}`,
+      pages: [
+        {
+          pageNumber: 1,
+          label: 'Legacy DOC Body',
+          text: cleanText,
+          tables: []
+        }
+      ],
+      pageCount: 1
+    };
+  }
 }
 
-/**
- * 3. Spreadsheet Extraction (CSV, TSV, XLSX, XLS)
- */
 function extractSpreadsheet(buffer) {
   const workbook = XLSX.read(buffer, { type: 'buffer' });
   const pages = [];
@@ -196,9 +211,6 @@ function extractSpreadsheet(buffer) {
   };
 }
 
-/**
- * 4. Jupyter Notebook (.ipynb) Extraction
- */
 function extractNotebook(buffer) {
   const raw = JSON.parse(buffer.toString('utf-8'));
   const cells = Array.isArray(raw.cells) ? raw.cells : [];
@@ -224,9 +236,6 @@ function extractNotebook(buffer) {
   };
 }
 
-/**
- * 5. Plain Text & Code Files (.txt, .md, .py, .r, .json, etc.)
- */
 function extractPlainText(buffer) {
   const text = buffer.toString('utf-8').trim();
   return {

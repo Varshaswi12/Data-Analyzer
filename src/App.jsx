@@ -158,7 +158,7 @@ export default function App() {
         }
       }
     } catch {
-      // Chat route may not be mounted yet until server/index.js is updated
+      // Chat route may not be mounted yet
     }
   };
 
@@ -288,7 +288,7 @@ export default function App() {
       const chatData = await chatRes.json();
 
       if (!chatRes.ok || !chatData.success) {
-        throw new Error(chatData.message || 'Agent failed to process your prompt.');
+        throw new Error(chatData.detail || chatData.message || 'Agent failed to process your prompt.');
       }
 
       if (chatData.conversation?._id) {
@@ -298,7 +298,14 @@ export default function App() {
       if (Array.isArray(chatData.conversation?.messages)) {
         setMessages(chatData.conversation.messages);
       } else if (chatData.reply) {
-        setMessages((prev) => [...prev, { role: 'assistant', content: chatData.reply, workflowMeta: chatData.meta }]);
+        setMessages((prev) => [
+          ...prev,
+          { role: 'assistant', content: chatData.reply, workflowMeta: chatData.meta }
+        ]);
+      }
+
+      if (chatData.generatedPdf) {
+        await fetchFiles();
       }
 
       await fetchConversations();
@@ -670,6 +677,59 @@ export default function App() {
                       <div className="text-[14px] leading-relaxed whitespace-pre-wrap">
                         {msg.content}
                       </div>
+
+                      {/* Inline Pie Charts & Bar Graphs */}
+                      {msg.workflowMeta?.charts?.length > 0 && (
+                        <div className="mt-4 grid grid-cols-1 md:grid-cols-2 gap-3">
+                          {msg.workflowMeta.charts.map((chart, chIdx) => (
+                            <div
+                              key={chart.id || chIdx}
+                              className="rounded-xl border border-[#dce4ef] bg-[#f8fafd] p-3"
+                            >
+                              <p className="text-[11px] font-semibold text-[#172033] mb-2">
+                                {chart.title}
+                              </p>
+                              {chart.imageBase64 && (
+                                <img
+                                  src={chart.imageBase64}
+                                  alt={chart.title}
+                                  className="w-full h-auto rounded-lg bg-white border border-slate-100"
+                                />
+                              )}
+                            </div>
+                          ))}
+                        </div>
+                      )}
+
+                      {/* Downloadable PDF Report Card */}
+                      {msg.workflowMeta?.generatedPdf?.downloadUrl && (
+                        <div className="mt-4 flex items-center justify-between gap-3 rounded-xl border border-[#c7daf5] bg-[#eef5ff] px-3.5 py-2.5">
+                          <div className="flex items-center gap-2.5 truncate">
+                            <span className="w-8 h-8 shrink-0 flex items-center justify-center rounded-lg bg-[#172033] text-white text-[9px] font-bold">
+                              PDF
+                            </span>
+                            <div className="truncate">
+                              <p className="text-[12px] font-semibold text-[#172033] truncate">
+                                {msg.workflowMeta.generatedPdf.fileName}
+                              </p>
+                              <p className="text-[10px] text-[#526783]">
+                                Complete report with charts · Ready to download
+                              </p>
+                            </div>
+                          </div>
+                          <a
+                            href={msg.workflowMeta.generatedPdf.downloadUrl}
+                            download={msg.workflowMeta.generatedPdf.fileName}
+                            target="_blank"
+                            rel="noreferrer"
+                            className="inline-flex items-center gap-1.5 shrink-0 rounded-lg bg-[#172033] hover:bg-[#26324a] px-3 py-1.5 text-[11px] font-semibold text-white transition-colors shadow-xs"
+                          >
+                            <Download className="w-3.5 h-3.5" />
+                            <span>Download PDF</span>
+                          </a>
+                        </div>
+                      )}
+
                       {msg.workflowMeta?.citations?.length > 0 && (
                         <div className="mt-3 pt-2.5 border-t border-slate-100 flex flex-wrap gap-1.5">
                           {msg.workflowMeta.citations.map((cite, cIdx) => (
@@ -687,7 +747,7 @@ export default function App() {
                   {isSubmitting && (
                     <div className="bg-white border border-[#dce4ef] text-[#526783] rounded-2xl p-4 max-w-md flex items-center gap-2.5 text-[13px]">
                       <Loader2 className="w-4 h-4 animate-spin text-[#4f7db8]" />
-                      <span>Extracting documents, planning & validating response...</span>
+                      <span>Extracting documents, generating charts & building report...</span>
                     </div>
                   )}
                   <div ref={chatEndRef} />

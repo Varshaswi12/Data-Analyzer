@@ -2,7 +2,7 @@ import os
 import re
 import json
 import time
-from typing import List, Dict, Any, Tuple
+from typing import List, Dict, Any, Tuple, Optional
 from google import genai
 from google.genai import types
 from openai import OpenAI
@@ -20,14 +20,14 @@ def _set_cooldown(provider_id: str, seconds: int = 60) -> None:
 
 def _build_provider_chain() -> List[Dict[str, Any]]:
     chain = []
-    # 1. Gemini keys x models (separate quota pools per key and per model)
+    # 1. Gemini keys x active models (separate quota pools per key and per model)
     gemini_keys = [
         ("gemini-key1", os.getenv("GEMINI_API_KEY")),
         ("gemini-key2", os.getenv("GEMINI_API_KEY_2")),
     ]
     for key_label, key_val in gemini_keys:
         if key_val:
-            for model in ["gemini-2.5-flash", "gemini-2.5-flash-lite"]:
+            for model in ["gemini-2.5-flash", "gemini-3.5-flash-lite"]:
                 chain.append({
                     "id": f"{key_label}:{model}",
                     "type": "gemini",
@@ -96,9 +96,12 @@ def _call_single_turn(
                     config=types.GenerateContentConfig(
                         system_instruction=system_instruction,
                         temperature=temperature,
+                        automatic_function_calling=types.AutomaticFunctionCallingConfig(disable=True),
                     ),
                 )
                 text = resp.text or ""
+                if not text.strip():
+                    raise RuntimeError(f"Empty response returned by {pid}")
                 finish_reason = ""
                 if resp.candidates and resp.candidates[0].finish_reason:
                     finish_reason = str(resp.candidates[0].finish_reason)
@@ -115,12 +118,22 @@ def _call_single_turn(
                 )
                 choice = resp.choices[0]
                 text = choice.message.content or ""
+                if not text.strip():
+                    raise RuntimeError(f"Empty response returned by {pid}")
                 is_truncated = (choice.finish_reason == "length")
                 return text, is_truncated, pid
 
         except Exception as e:
             err_str = str(e)
-            if any(code in err_str for code in ["429", "413", "500", "502", "503", "RESOURCE_EXHAUSTED", "rate"]):
+            if any(code in err_str for code in ["404", "NOT_FOUND", "no longer available"]):
+                _set_cooldown(pid, 86400)
+                last_error = e
+                print(f"[Agent Fallback] {pid} unavailable (404), switching to next model...")
+                continue
+            if any(code in err_str for code in [
+                "429", "413", "500", "502", "503", "504",
+                "RESOURCE_EXHAUSTED", "rate", "quota", "overloaded", "timeout", "Empty response"
+            ]):
                 _set_cooldown(pid, 60)
                 last_error = e
                 print(f"[Agent Fallback] {pid} hit quota/error, switching to next model...")
@@ -132,35 +145,58 @@ def _call_single_turn(
 
 def _parse_structured_output(raw_output: str, fallback_prompt: str) -> Dict[str, Any]:
     meta_match = re.search(
-        r"===METADATA_JSON===\s*(\{.*?\})\s*===RESPONSE_MARKDOWN===",
+        r"===METADATA_JSON===\s*(\{.*?\})\s*===CHARTS_JSON===",
         raw_output,
         re.DOTALL,
     )
+    charts_match = re.search(
+        r"===CHARTS_JSON===\s*(\[.*?\])\s*===RESPONSE_MARKDOWN===",
+        raw_output,
+        re.DOTALL,
+    )
+
+    parsed_meta = {}
+    parsed_charts = []
+    markdown_body = raw_output.strip()
+
     if meta_match:
         try:
-            parsed = json.loads(meta_match.group(1))
+            parsed_meta = json.loads(meta_match.group(1))
         except Exception:
-            parsed = {}
+            parsed_meta = {}
+
+    if charts_match:
+        try:
+            parsed_charts = json.loads(charts_match.group(1))
+        except Exception:
+            parsed_charts = []
+        markdown_body = raw_output[charts_match.end():].strip()
+    elif meta_match:
         markdown_body = raw_output[meta_match.end():].strip()
     else:
         try:
-            parsed = json.loads(raw_output)
-            markdown_body = parsed.get("response", raw_output)
+            parsed_meta = json.loads(raw_output)
+            markdown_body = parsed_meta.get("response", raw_output)
         except Exception:
-            parsed = {}
             markdown_body = raw_output.strip()
 
     return {
-        "goal": parsed.get("goal") or fallback_prompt,
-        "plan": parsed.get("plan") if isinstance(parsed.get("plan"), list) else [],
-        "exportFormat": parsed.get("exportFormat") or "none",
-        "citations": parsed.get("citations") if isinstance(parsed.get("citations"), list) else [],
-        "validated": bool(parsed.get("validated", True)),
+        "goal": parsed_meta.get("goal") or fallback_prompt,
+        "plan": parsed_meta.get("plan") if isinstance(parsed_meta.get("plan"), list) else [],
+        "exportFormat": parsed_meta.get("exportFormat") or "none",
+        "citations": parsed_meta.get("citations") if isinstance(parsed_meta.get("citations"), list) else [],
+        "validated": bool(parsed_meta.get("validated", True)),
+        "charts": parsed_charts if isinstance(parsed_charts, list) else [],
         "response": markdown_body or "No response generated.",
     }
 
 
-def run_document_agent(prompt: str, files: List[Dict[str, Any]], history: List[Dict[str, Any]] = None) -> Dict[str, Any]:
+def run_document_agent(
+    prompt: str,
+    files: List[Dict[str, Any]],
+    history: List[Dict[str, Any]] = None,
+    previous_report: Optional[Dict[str, Any]] = None,
+) -> Dict[str, Any]:
     doc_context_parts = []
     for index, f in enumerate(files):
         extracted = f.get("extractedText", "")
@@ -173,30 +209,43 @@ def run_document_agent(prompt: str, files: List[Dict[str, Any]], history: List[D
     recent_history = ""
     if history:
         recent_history = "\n".join(
-            [f"{m.get('role', 'user').upper()}: {m.get('content', '')}" for m in history[-6:]]
+            [f"{m.get('role', 'user').upper()}: {m.get('content', '')}" for m in history[-8:]]
+        )
+
+    prev_report_context = "None"
+    if previous_report:
+        prev_report_context = (
+            f"PREVIOUS CHARTS JSON:\n{json.dumps(previous_report.get('charts', []))}\n\n"
+            f"PREVIOUS REPORT MARKDOWN:\n{previous_report.get('content', '')}"
         )
 
     system_instruction = (
         "You are the FileSpace AI Workflow Agent. Follow this strict 4-stage pipeline for every request:\n"
-        "1. INTERPRET: Identify the user's goal, relevant source files, target export format (docx, pdf, both, or none), and constraints.\n"
+        "1. INTERPRET: Identify the user's goal, relevant source files, whether pie/bar charts are requested or helpful, and whether a downloadable PDF is needed ('pdf' or 'none').\n"
         "2. PLAN: Formulate ordered analytical/composition steps.\n"
-        "3. EXECUTE: Analyze, compute, transform, or compose the response strictly using the provided SOURCE documents.\n"
+        "3. EXECUTE: Analyze, compute exact numbers, and compose the response strictly using the provided SOURCE documents. If the user asks to modify a previous report, chart, or PDF, update the PREVIOUS GENERATED REPORT STATE accordingly.\n"
         "4. VALIDATE: Verify every factual claim or calculation against the sources and attach exact source + anchor citations (e.g., [FileName - Page 2] or [IRIS.csv - Sheet: Sheet1]).\n\n"
-        "OUTPUT FORMAT (STRICTLY FOLLOW THIS STRUCTURE):\n"
+        "OUTPUT FORMAT (STRICTLY FOLLOW THESE 3 DELIMITED SECTIONS):\n"
         "===METADATA_JSON===\n"
         "{\n"
         '  "goal": "Brief summary of user objective",\n'
         '  "plan": ["Step 1...", "Step 2..."],\n'
-        '  "exportFormat": "none | docx | pdf | both",\n'
+        '  "exportFormat": "pdf or none (set to pdf whenever user asks for a PDF report, downloadable file, or modified PDF)",\n'
         '  "citations": ["FileName - Page 1"],\n'
         '  "validated": true\n'
         "}\n"
+        "===CHARTS_JSON===\n"
+        '[\n'
+        '  {"type": "bar", "title": "Chart Title", "labels": ["Category A", "Category B"], "values": [45, 55], "yLabel": "Score"}\n'
+        ']\n'
+        "(Return [] if no charts are requested or relevant. Supported types: 'bar' and 'pie'. Values must be pure numbers.)\n"
         "===RESPONSE_MARKDOWN===\n"
-        "Write your complete, exhaustive Markdown report here with inline citations. Never truncate early."
+        "Write your complete, exhaustive Markdown report here with tables, headings, and inline citations. Never truncate early."
     )
 
     user_message = (
         f"CONVERSATION HISTORY:\n{recent_history or 'None'}\n\n"
+        f"PREVIOUS GENERATED REPORT STATE (FOR FOLLOW-UP EDITS):\n{prev_report_context}\n\n"
         f"AVAILABLE UPLOADED FILES ({len(files)}):\n{document_context or 'No files uploaded yet.'}\n\n"
         f"USER PROMPT:\n{prompt}"
     )

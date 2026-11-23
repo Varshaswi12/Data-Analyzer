@@ -1,11 +1,15 @@
+import os
 from datetime import datetime
 from bson import ObjectId
 from fastapi import APIRouter, HTTPException
 from ..db import get_db
 from ..models import ChatRequest
 from ..services.agent import run_document_agent
+from ..services.extractor import extract_document
+from ..services.report_generator import generate_chart_images, build_pdf_report
 
 router = APIRouter(prefix="/api/chat", tags=["chat"])
+
 
 def format_conversation_summary(doc: dict) -> dict:
     return {
@@ -13,8 +17,9 @@ def format_conversation_summary(doc: dict) -> dict:
         "_id": str(doc["_id"]),
         "title": doc.get("title", "Untitled Chat"),
         "createdAt": doc.get("createdAt"),
-        "updatedAt": doc.get("updatedAt")
+        "updatedAt": doc.get("updatedAt"),
     }
+
 
 def format_conversation_full(doc: dict) -> dict:
     messages = []
@@ -25,7 +30,7 @@ def format_conversation_full(doc: dict) -> dict:
             "content": m.get("content"),
             "fileIds": file_ids,
             "workflowMeta": m.get("workflowMeta", {}),
-            "createdAt": m.get("createdAt")
+            "createdAt": m.get("createdAt"),
         })
 
     return {
@@ -34,8 +39,9 @@ def format_conversation_full(doc: dict) -> dict:
         "title": doc.get("title", "Untitled Chat"),
         "messages": messages,
         "createdAt": doc.get("createdAt"),
-        "updatedAt": doc.get("updatedAt")
+        "updatedAt": doc.get("updatedAt"),
     }
+
 
 @router.get("/")
 def list_conversations():
@@ -46,6 +52,7 @@ def list_conversations():
         return {"success": True, "conversations": conversations}
     except Exception as e:
         return {"success": False, "conversations": [], "message": str(e)}
+
 
 @router.get("/{conv_id}")
 def get_conversation(conv_id: str):
@@ -58,6 +65,7 @@ def get_conversation(conv_id: str):
     except Exception as e:
         raise HTTPException(status_code=500, detail=str(e))
 
+
 @router.post("/")
 async def chat_with_agent(req: ChatRequest):
     prompt = req.prompt.strip()
@@ -66,7 +74,7 @@ async def chat_with_agent(req: ChatRequest):
 
     db = get_db()
 
-    # Load or create conversation
+    # 1. Load or create conversation memory
     conv_doc = None
     if req.conversationId:
         try:
@@ -79,43 +87,98 @@ async def chat_with_agent(req: ChatRequest):
             "title": prompt[:60],
             "messages": [],
             "createdAt": datetime.utcnow(),
-            "updatedAt": datetime.utcnow()
+            "updatedAt": datetime.utcnow(),
         }
         res = db.conversations.insert_one(conv_doc)
         conv_doc["_id"] = res.inserted_id
 
-    # Load files for context
+    # 2. Load files for context (and auto-heal any file whose extractedText was empty)
     files = []
     if req.fileIds:
-        valid_ids = []
-        for fid in req.fileIds:
-            try:
-                valid_ids.append(ObjectId(fid))
-            except Exception:
-                pass
+        valid_ids = [ObjectId(fid) for fid in req.fileIds if ObjectId.is_valid(fid)]
         if valid_ids:
-            cursor = db.files.find({"_id": {"$in": valid_ids}}, {"data": 0})
-            files = list(cursor)
+            files = list(db.files.find({"_id": {"$in": valid_ids}}))
     else:
-        cursor = db.files.find({}, {"data": 0}).sort("createdAt", -1).limit(5)
-        files = list(cursor)
+        files = list(db.files.find({}).sort("createdAt", -1).limit(5))
 
-    # Run agent
+    for f in files:
+        if not (f.get("extractedText") or "").strip():
+            raw_bytes = bytes(f["data"]) if f.get("data") else None
+            if not raw_bytes and f.get("filePath") and os.path.exists(f["filePath"]):
+                with open(f["filePath"], "rb") as disk_f:
+                    raw_bytes = disk_f.read()
+            if raw_bytes:
+                try:
+                    ext = f.get("extension") or f.get("originalName", "").split(".")[-1]
+                    extracted = extract_document(raw_bytes, f.get("originalName", "file"), ext)
+                    f["extractedText"] = extracted.get("extractedText", "")
+                    db.files.update_one(
+                        {"_id": f["_id"]},
+                        {"$set": {
+                            "extractedText": f["extractedText"],
+                            "pages": extracted.get("pages", []),
+                            "pageCount": extracted.get("pageCount", 0),
+                            "extractionStatus": "completed",
+                            "extractionError": None,
+                        }}
+                    )
+                except Exception as ex:
+                    print(f"[Auto-Extract Warning] Could not re-extract {f.get('originalName')}: {ex}")
+        f.pop("data", None)
+
+    # 3. Extract previous assistant report & chart state for iterative edits
+    previous_report = None
+    for msg in reversed(conv_doc.get("messages", [])):
+        if msg.get("role") == "assistant":
+            meta = msg.get("workflowMeta", {})
+            previous_report = {
+                "content": msg.get("content", ""),
+                "charts": meta.get("rawCharts", []),
+            }
+            break
+
+    # 4. Run AI Agent
     try:
         agent_output = run_document_agent(
             prompt=prompt,
             files=files,
-            history=conv_doc.get("messages", [])
+            history=conv_doc.get("messages", []),
+            previous_report=previous_report,
         )
     except Exception as e:
         raise HTTPException(status_code=500, detail=f"Failed to run AI agent: {str(e)}")
+
+    # 5. Render Pie / Bar Charts
+    raw_charts = agent_output.get("charts", [])
+    enriched_charts = generate_chart_images(raw_charts)
+
+    # Strip raw binary bytes before JSON serialization/Mongo storage
+    public_charts = [
+        {k: v for k, v in ch.items() if k != "_pngBytes"}
+        for ch in enriched_charts
+    ]
+
+    # 6. Generate Downloadable PDF if requested
+    generated_pdf = None
+    wants_pdf = (
+        agent_output.get("exportFormat") in ("pdf", "both")
+        or "pdf" in prompt.lower()
+    )
+    if wants_pdf:
+        generated_pdf = build_pdf_report(
+            title=agent_output.get("goal") or "Document Analysis Report",
+            markdown_text=agent_output["response"],
+            enriched_charts=enriched_charts,
+            citations=agent_output.get("citations", []),
+            db=db,
+        )
 
     now = datetime.utcnow()
     user_msg = {
         "role": "user",
         "content": prompt,
         "fileIds": [f["_id"] for f in files],
-        "createdAt": now
+        "createdAt": now,
     }
 
     assistant_msg = {
@@ -126,10 +189,14 @@ async def chat_with_agent(req: ChatRequest):
             "goal": agent_output["goal"],
             "plan": agent_output["plan"],
             "citations": agent_output["citations"],
-            "exportFormat": agent_output["exportFormat"],
-            "validated": agent_output["validated"]
+            "exportFormat": "pdf" if generated_pdf else agent_output["exportFormat"],
+            "validated": agent_output["validated"],
+            "modelsUsed": agent_output.get("modelsUsed", []),
+            "rawCharts": raw_charts,
+            "charts": public_charts,
+            "generatedPdf": generated_pdf,
         },
-        "createdAt": now
+        "createdAt": now,
     }
 
     conv_doc["messages"].append(user_msg)
@@ -138,17 +205,14 @@ async def chat_with_agent(req: ChatRequest):
 
     db.conversations.update_one(
         {"_id": conv_doc["_id"]},
-        {
-            "$set": {
-                "messages": conv_doc["messages"],
-                "updatedAt": now
-            }
-        }
+        {"$set": {"messages": conv_doc["messages"], "updatedAt": now}},
     )
 
     return {
         "success": True,
         "reply": agent_output["response"],
-        "meta": agent_output,
-        "conversation": format_conversation_full(conv_doc)
+        "charts": public_charts,
+        "generatedPdf": generated_pdf,
+        "meta": assistant_msg["workflowMeta"],
+        "conversation": format_conversation_full(conv_doc),
     }

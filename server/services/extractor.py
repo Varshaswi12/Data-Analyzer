@@ -5,6 +5,7 @@ import pandas as pd
 from pypdf import PdfReader
 from docx import Document
 
+
 def extract_document(buffer: bytes, filename: str, extension: str) -> Dict[str, Any]:
     ext = (extension or filename.split(".")[-1]).lower()
 
@@ -21,6 +22,7 @@ def extract_document(buffer: bytes, filename: str, extension: str) -> Dict[str, 
         return extract_notebook(buffer)
     else:
         return extract_plain_text(buffer)
+
 
 def extract_pdf(buffer: bytes) -> Dict[str, Any]:
     reader = PdfReader(io.BytesIO(buffer))
@@ -46,11 +48,11 @@ def extract_pdf(buffer: bytes) -> Dict[str, Any]:
         "pageCount": len(pages)
     }
 
+
 def extract_docx(buffer: bytes) -> Dict[str, Any]:
     doc = Document(io.BytesIO(buffer))
     paragraphs = [p.text.strip() for p in doc.paragraphs if p.text.strip()]
-    
-    # Also extract tables if present
+
     table_texts = []
     for table in doc.tables:
         for row in table.rows:
@@ -72,31 +74,65 @@ def extract_docx(buffer: bytes) -> Dict[str, Any]:
         "pageCount": 1
     }
 
+
+def _dataframe_to_rich_text(df: pd.DataFrame, sheet_label: str = "Sheet1") -> str:
+    parts = [
+        f"[{sheet_label}]",
+        f"Columns ({len(df.columns)}): {list(df.columns)}",
+        f"Total Rows: {len(df)}",
+    ]
+
+    # Summary statistics for numeric and categorical columns
+    try:
+        desc = df.describe(include="all").fillna("").to_string()
+        parts.append(f"Summary Statistics:\n{desc}")
+    except Exception:
+        pass
+
+    # Exact category counts for low-cardinality columns (used for pie/bar charts)
+    for col in df.columns:
+        try:
+            if df[col].nunique(dropna=True) <= 20:
+                vc = df[col].value_counts(dropna=False).to_dict()
+                parts.append(f"Value Counts for '{col}': {vc}")
+        except Exception:
+            pass
+
+    # Include full rows (up to 300 rows) in clean CSV format without needing 'tabulate'
+    max_rows = 300
+    if len(df) <= max_rows:
+        parts.append(f"Full Dataset (CSV):\n{df.to_csv(index=False)}")
+    else:
+        parts.append(f"First {max_rows} Rows (CSV):\n{df.head(max_rows).to_csv(index=False)}")
+
+    return "\n\n".join(parts)
+
+
 def extract_spreadsheet(buffer: bytes, ext: str) -> Dict[str, Any]:
     bio = io.BytesIO(buffer)
     pages: List[Dict[str, Any]] = []
     text_chunks: List[str] = []
 
-    if ext == "csv":
-        df = pd.read_csv(bio)
-        summary = f"Columns: {list(df.columns)}\nRows: {len(df)}\nSample:\n{df.head(5).to_markdown()}"
-        pages.append({"pageNumber": 1, "label": "Sheet1", "text": summary, "tables": []})
-        text_chunks.append(summary)
-    elif ext == "tsv":
-        df = pd.read_csv(bio, sep="\t")
-        summary = f"Columns: {list(df.columns)}\nRows: {len(df)}\nSample:\n{df.head(5).to_markdown()}"
+    if ext in ("csv", "tsv"):
+        sep = "\t" if ext == "tsv" else ","
+        try:
+            df = pd.read_csv(bio, sep=sep)
+        except UnicodeDecodeError:
+            bio.seek(0)
+            df = pd.read_csv(bio, sep=sep, encoding="latin-1")
+        summary = _dataframe_to_rich_text(df, "Sheet: Sheet1")
         pages.append({"pageNumber": 1, "label": "Sheet1", "text": summary, "tables": []})
         text_chunks.append(summary)
     elif ext == "parquet":
         df = pd.read_parquet(bio)
-        summary = f"Columns: {list(df.columns)}\nRows: {len(df)}\nSample:\n{df.head(5).to_markdown()}"
+        summary = _dataframe_to_rich_text(df, "Dataset")
         pages.append({"pageNumber": 1, "label": "Dataset", "text": summary, "tables": []})
         text_chunks.append(summary)
     else:  # xlsx, xls
         excel = pd.ExcelFile(bio)
         for idx, sheet_name in enumerate(excel.sheet_names):
             df = pd.read_excel(excel, sheet_name=sheet_name)
-            summary = f"[Sheet: {sheet_name}]\nColumns: {list(df.columns)}\nRows: {len(df)}\nSample:\n{df.head(5).to_markdown()}"
+            summary = _dataframe_to_rich_text(df, f"Sheet: {sheet_name}")
             pages.append({"pageNumber": idx + 1, "label": sheet_name, "text": summary, "tables": []})
             text_chunks.append(summary)
 
@@ -105,6 +141,7 @@ def extract_spreadsheet(buffer: bytes, ext: str) -> Dict[str, Any]:
         "pages": pages,
         "pageCount": len(pages)
     }
+
 
 def extract_notebook(buffer: bytes) -> Dict[str, Any]:
     try:
@@ -116,7 +153,7 @@ def extract_notebook(buffer: bytes) -> Dict[str, Any]:
             source = "".join(cell.get("source", []))
             chunks.append(f"[{cell_type.upper()} Cell {idx+1}]\n{source}")
         text = "\n\n".join(chunks)
-    except Exception as e:
+    except Exception:
         text = buffer.decode("utf-8", errors="replace")
 
     return {
@@ -124,6 +161,7 @@ def extract_notebook(buffer: bytes) -> Dict[str, Any]:
         "pages": [{"pageNumber": 1, "label": "Notebook", "text": text, "tables": []}],
         "pageCount": 1
     }
+
 
 def extract_plain_text(buffer: bytes) -> Dict[str, Any]:
     text = buffer.decode("utf-8", errors="replace")
