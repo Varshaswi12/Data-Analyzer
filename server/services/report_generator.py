@@ -1,44 +1,43 @@
+import io
 import os
 import re
-import io
-import time
-import base64
-import random
 from datetime import datetime
 from typing import List, Dict, Any, Optional
 
 import matplotlib
-matplotlib.use("Agg")  # Non-GUI backend for servers
+matplotlib.use("Agg")
 import matplotlib.pyplot as plt
 
 from reportlab.lib.pagesizes import A4
 from reportlab.lib import colors
 from reportlab.lib.styles import getSampleStyleSheet, ParagraphStyle
 from reportlab.platypus import (
-    SimpleDocTemplate, Paragraph, Spacer, Image, Table, TableStyle, HRFlowable
+    SimpleDocTemplate,
+    Paragraph,
+    Spacer,
+    Image as RLImage,
+    Table,
+    TableStyle,
 )
+from reportlab.lib.units import inch
 
-UPLOAD_DIR = os.path.abspath(os.path.join(os.path.dirname(__file__), "../../uploads"))
-os.makedirs(UPLOAD_DIR, exist_ok=True)
+GENERATED_DIR = os.path.join(os.path.dirname(os.path.dirname(__file__)), "uploads", "generated")
+os.makedirs(GENERATED_DIR, exist_ok=True)
 
 
-def render_chart_to_png_bytes(chart: Dict[str, Any]) -> Optional[bytes]:
-    """Renders a single pie or bar chart dictionary to PNG bytes."""
-    chart_type = str(chart.get("type", "bar")).lower()
-    title = str(chart.get("title", "Data Chart"))
-    labels = [str(x) for x in chart.get("labels", [])]
-    raw_values = chart.get("values", [])
+def render_chart_to_png_bytes(chart: Dict[str, Any]) -> bytes:
+    chart_type = (chart.get("type") or "bar").lower()
+    title = chart.get("title") or "Chart"
+    labels = [str(l) for l in (chart.get("labels") or [])]
+    values = [float(v) for v in (chart.get("values") or [])]
+    x_label = chart.get("x_label") or ""
+    y_label = chart.get("y_label") or ""
 
-    if not labels or not raw_values or len(labels) != len(raw_values):
-        return None
+    if not labels or not values or len(labels) != len(values):
+        return b""
 
-    try:
-        values = [float(v) for v in raw_values]
-    except (ValueError, TypeError):
-        return None
-
-    fig, ax = plt.subplots(figsize=(6.5, 4.0), dpi=150)
-    palette = ["#4F46E5", "#0EA5E9", "#10B981", "#F59E0B", "#EF4444", "#8B5CF6", "#EC4899"]
+    palette = ["#172033", "#3b82f6", "#10b981", "#f59e0b", "#6366f1", "#ec4899", "#14b8a6", "#64748b"]
+    fig, ax = plt.subplots(figsize=(6.4, 3.8), dpi=150)
 
     if chart_type == "pie":
         wedges, texts, autotexts = ax.pie(
@@ -47,19 +46,22 @@ def render_chart_to_png_bytes(chart: Dict[str, Any]) -> Optional[bytes]:
             autopct="%1.1f%%",
             startangle=140,
             colors=palette[: len(values)],
-            textprops={"fontsize": 9},
+            textprops={"fontsize": 8.5, "color": "#1e293b"},
         )
-        for at in autotexts:
-            at.set_color("white")
-            at.set_fontweight("bold")
+        for autotext in autotexts:
+            autotext.set_color("white")
+            autotext.set_fontweight("bold")
         ax.axis("equal")
     else:
-        bars = ax.bar(labels, values, color=palette[: len(values)], width=0.55)
-        ax.set_ylabel(str(chart.get("yLabel", "Value")), fontsize=9)
-        ax.grid(axis="y", linestyle="--", alpha=0.4)
+        bars = ax.bar(labels, values, color=palette[: len(values)], width=0.52, edgecolor="#0f172a", linewidth=0.5)
+        ax.set_ylabel(y_label, fontsize=9, color="#334155")
+        if x_label:
+            ax.set_xlabel(x_label, fontsize=9, color="#334155")
+        ax.tick_params(axis="x", labelsize=8.5, rotation=15 if len(labels) > 4 else 0)
+        ax.tick_params(axis="y", labelsize=8.5)
         ax.spines["top"].set_visible(False)
         ax.spines["right"].set_visible(False)
-        plt.xticks(rotation=20, ha="right", fontsize=8.5)
+        ax.grid(axis="y", linestyle="--", alpha=0.35)
         for bar in bars:
             h = bar.get_height()
             ax.annotate(
@@ -71,9 +73,10 @@ def render_chart_to_png_bytes(chart: Dict[str, Any]) -> Optional[bytes]:
                 va="bottom",
                 fontsize=8,
                 fontweight="bold",
+                color="#172033",
             )
 
-    ax.set_title(title, fontsize=11, fontweight="bold", pad=12)
+    ax.set_title(title, fontsize=11, fontweight="bold", color="#172033", pad=12)
     plt.tight_layout()
 
     buf = io.BytesIO()
@@ -84,30 +87,64 @@ def render_chart_to_png_bytes(chart: Dict[str, Any]) -> Optional[bytes]:
 
 
 def generate_chart_images(charts: List[Dict[str, Any]]) -> List[Dict[str, Any]]:
-    """Enriches chart objects with base64 PNG strings for frontend preview and raw bytes for PDF."""
+    import base64
+
     enriched = []
-    for idx, c in enumerate(charts):
-        png_bytes = render_chart_to_png_bytes(c)
+    for idx, chart in enumerate(charts):
+        png_bytes = render_chart_to_png_bytes(chart)
         if png_bytes:
+            b64 = base64.b64encode(png_bytes).decode("ascii")
             enriched.append({
-                "id": f"chart-{idx + 1}",
-                "type": c.get("type", "bar"),
-                "title": c.get("title", f"Chart {idx + 1}"),
-                "labels": c.get("labels", []),
-                "values": c.get("values", []),
-                "imageBase64": f"data:image/png;base64,{base64.b64encode(png_bytes).decode('utf-8')}",
+                **chart,
+                "id": chart.get("id") or f"chart_{idx + 1}",
+                "imageBase64": f"data:image/png;base64,{b64}",
                 "_pngBytes": png_bytes,
             })
     return enriched
 
 
-def _clean_inline_markdown(text: str) -> str:
-    """Converts basic Markdown bold/italic/code into ReportLab XML tags."""
+def _sanitize_xml(text: str) -> str:
     text = text.replace("&", "&amp;").replace("<", "&lt;").replace(">", "&gt;")
     text = re.sub(r"\*\*(.+?)\*\*", r"<b>\1</b>", text)
-    text = re.sub(r"\*(.+?)\*", r"<i>\1</i>", text)
-    text = re.sub(r"`(.+?)`", r"<font name='Courier'>\1</font>", text)
     return text
+
+
+def _build_pdf_table(table_lines: List[str], cell_style: ParagraphStyle) -> Optional[Table]:
+    rows = []
+    for line in table_lines:
+        stripped = line.strip()
+        if not stripped.startswith("|"):
+            continue
+        cells = [c.strip() for c in stripped.strip("|").split("|")]
+        if all(re.match(r"^:?-{2,}:?$", c) for c in cells if c):
+            continue
+        rows.append([Paragraph(_sanitize_xml(c), cell_style) for c in cells])
+
+    if not rows:
+        return None
+
+    col_count = max(len(r) for r in rows)
+    for r in rows:
+        while len(r) < col_count:
+            r.append(Paragraph("", cell_style))
+
+    avail_width = 6.7 * inch
+    col_widths = [avail_width / col_count] * col_count
+    tbl = Table(rows, colWidths=col_widths, repeatRows=1)
+    tbl.setStyle(TableStyle([
+        ("BACKGROUND", (0, 0), (-1, 0), colors.HexColor("#172033")),
+        ("TEXTCOLOR", (0, 0), (-1, 0), colors.white),
+        ("FONTNAME", (0, 0), (-1, 0), "Helvetica-Bold"),
+        ("FONTSIZE", (0, 0), (-1, -1), 8.5),
+        ("ROWBACKGROUNDS", (0, 1), (-1, -1), [colors.white, colors.HexColor("#f8fafc")]),
+        ("GRID", (0, 0), (-1, -1), 0.4, colors.HexColor("#cbd5e1")),
+        ("VALIGN", (0, 0), (-1, -1), "MIDDLE"),
+        ("LEFTPADDING", (0, 0), (-1, -1), 5),
+        ("RIGHTPADDING", (0, 0), (-1, -1), 5),
+        ("TOPPADDING", (0, 0), (-1, -1), 4),
+        ("BOTTOMPADDING", (0, 0), (-1, -1), 4),
+    ]))
+    return tbl
 
 
 def build_pdf_report(
@@ -115,162 +152,171 @@ def build_pdf_report(
     markdown_text: str,
     enriched_charts: List[Dict[str, Any]],
     citations: List[str],
-    db,
+    db: Any,
 ) -> Dict[str, Any]:
-    """Builds a complete PDF with text, tables, and embedded charts, and saves it to MongoDB files."""
-    buffer = io.BytesIO()
+    pdf_buffer = io.BytesIO()
     doc = SimpleDocTemplate(
-        buffer,
+        pdf_buffer,
         pagesize=A4,
-        rightMargin=42,
-        leftMargin=42,
-        topMargin=48,
-        bottomMargin=42,
+        rightMargin=44,
+        leftMargin=44,
+        topMargin=44,
+        bottomMargin=44,
     )
 
     styles = getSampleStyleSheet()
     title_style = ParagraphStyle(
         "ReportTitle",
         parent=styles["Heading1"],
-        fontSize=18,
-        textColor=colors.HexColor("#1E1B4B"),
+        fontSize=17,
+        textColor=colors.HexColor("#172033"),
         spaceAfter=6,
     )
-    h2_style = ParagraphStyle(
-        "ReportH2",
-        parent=styles["Heading2"],
-        fontSize=13,
-        textColor=colors.HexColor("#312E81"),
-        spaceBefore=12,
-        spaceAfter=4,
+    subtitle_style = ParagraphStyle(
+        "ReportSubtitle",
+        parent=styles["Normal"],
+        fontSize=9,
+        textColor=colors.HexColor("#64748b"),
+        spaceAfter=14,
     )
-    h3_style = ParagraphStyle(
-        "ReportH3",
-        parent=styles["Heading3"],
-        fontSize=11,
-        textColor=colors.HexColor("#1F2937"),
-        spaceBefore=8,
-        spaceAfter=3,
+    h2_style = ParagraphStyle(
+        "SectionH2",
+        parent=styles["Heading2"],
+        fontSize=12.5,
+        textColor=colors.HexColor("#1e293b"),
+        spaceBefore=12,
+        spaceAfter=5,
     )
     body_style = ParagraphStyle(
         "ReportBody",
-        parent=styles["BodyText"],
+        parent=styles["Normal"],
         fontSize=10,
-        leading=14,
-        textColor=colors.HexColor("#111827"),
-        spaceAfter=5,
+        leading=14.5,
+        textColor=colors.HexColor("#1e293b"),
+        spaceAfter=6,
+    )
+    bullet_style = ParagraphStyle(
+        "ReportBullet",
+        parent=body_style,
+        leftIndent=14,
+        spaceAfter=4,
+    )
+    cell_style = ParagraphStyle(
+        "TableCell",
+        parent=styles["Normal"],
+        fontSize=8.5,
+        leading=11,
+        textColor=colors.HexColor("#1e293b"),
     )
 
-    story = [
-        Paragraph(_clean_inline_markdown(title), title_style),
-        Paragraph(
-            f"<font color='#6B7280' size='8'>Generated by Data Analyzer AI • {datetime.utcnow().strftime('%Y-%m-%d %H:%M UTC')}</font>",
-            body_style,
-        ),
-        HRFlowable(width="100%", thickness=1, color=colors.HexColor("#E5E7EB"), spaceAfter=12),
-    ]
+    chart_lookup = {ch.get("id"): ch for ch in enriched_charts if ch.get("id")}
+    rendered_chart_ids = set()
 
-    # Parse Markdown lines (headings, bullets, tables, paragraphs)
-    lines = markdown_text.splitlines()
-    table_buffer = []
-
-    def flush_table():
-        if not table_buffer:
+    def append_chart_flowables(chart_obj: Dict[str, Any]):
+        png_bytes = chart_obj.get("_pngBytes")
+        if not png_bytes:
             return
-        rows = []
-        for raw_row in table_buffer:
-            cells = [c.strip() for c in raw_row.strip("|").split("|")]
-            if all(set(c) <= {"-", ":"} for c in cells):
-                continue
-            rows.append([Paragraph(_clean_inline_markdown(c), body_style) for c in cells])
-        if rows:
-            t = Table(rows, hAlign="LEFT")
-            t.setStyle(TableStyle([
-                ("BACKGROUND", (0, 0), (-1, 0), colors.HexColor("#EEF2FF")),
-                ("TEXTCOLOR", (0, 0), (-1, 0), colors.HexColor("#1E1B4B")),
-                ("GRID", (0, 0), (-1, -1), 0.5, colors.HexColor("#CBD5E1")),
-                ("PADDING", (0, 0), (-1, -1), 6),
-            ]))
-            story.append(Spacer(1, 6))
-            story.append(t)
-            story.append(Spacer(1, 8))
-        table_buffer.clear()
+        img = RLImage(io.BytesIO(png_bytes), width=5.6 * inch, height=3.3 * inch)
+        story.append(Spacer(1, 6))
+        story.append(img)
+        story.append(Spacer(1, 10))
 
-    for line in lines:
-        stripped = line.strip()
-        if stripped.startswith("|") and stripped.endswith("|"):
-            table_buffer.append(stripped)
+    story = []
+    story.append(Paragraph(_sanitize_xml(title or "Document Analysis Report"), title_style))
+    story.append(
+        Paragraph(
+            f"Generated by FileSpace AI Workspace • {datetime.utcnow().strftime('%Y-%m-%d %H:%M UTC')}",
+            subtitle_style,
+        )
+    )
+
+    lines = markdown_text.split("\n")
+    idx = 0
+    while idx < len(lines):
+        stripped = lines[idx].strip()
+
+        # Check for inline [[CHART:chart_id]] anchor
+        chart_match = re.match(r"^\[\[CHART:([^\]]+)\]\]$", stripped)
+        if chart_match:
+            cid = chart_match.group(1).strip()
+            if cid in chart_lookup:
+                append_chart_flowables(chart_lookup[cid])
+                rendered_chart_ids.add(cid)
+            idx += 1
             continue
-        else:
-            flush_table()
+
+        # Check for Markdown table block
+        if stripped.startswith("|"):
+            tbl_lines = []
+            while idx < len(lines) and lines[idx].strip().startswith("|"):
+                tbl_lines.append(lines[idx])
+                idx += 1
+            tbl = _build_pdf_table(tbl_lines, cell_style)
+            if tbl:
+                story.append(Spacer(1, 4))
+                story.append(tbl)
+                story.append(Spacer(1, 8))
+            continue
 
         if not stripped:
             story.append(Spacer(1, 4))
-        elif stripped.startswith("### "):
-            story.append(Paragraph(_clean_inline_markdown(stripped[4:]), h3_style))
+            idx += 1
+            continue
+
+        if stripped.startswith("### "):
+            story.append(Paragraph(_sanitize_xml(stripped[4:]), h2_style))
         elif stripped.startswith("## "):
-            story.append(Paragraph(_clean_inline_markdown(stripped[3:]), h2_style))
+            story.append(Paragraph(_sanitize_xml(stripped[3:]), h2_style))
         elif stripped.startswith("# "):
-            story.append(Paragraph(_clean_inline_markdown(stripped[2:]), title_style))
-        elif stripped.startswith(("- ", "* ")):
-            story.append(Paragraph(f"• {_clean_inline_markdown(stripped[2:])}", body_style))
+            story.append(Paragraph(_sanitize_xml(stripped[2:]), title_style))
+        elif stripped.startswith("- ") or stripped.startswith("* "):
+            story.append(Paragraph("• " + _sanitize_xml(stripped[2:]), bullet_style))
         else:
-            story.append(Paragraph(_clean_inline_markdown(stripped), body_style))
+            story.append(Paragraph(_sanitize_xml(stripped), body_style))
 
-    flush_table()
+        idx += 1
 
-    # Embed all generated charts
-    if enriched_charts:
-        story.append(Spacer(1, 10))
-        story.append(Paragraph("Visual Analytics & Charts", h2_style))
-        for ch in enriched_charts:
-            png_bytes = ch.get("_pngBytes")
-            if png_bytes:
-                img = Image(io.BytesIO(png_bytes), width=450, height=275)
-                story.append(img)
-                story.append(Spacer(1, 10))
+    # Fallback only if any chart wasn't anchored in text
+    for ch in enriched_charts:
+        if ch.get("id") not in rendered_chart_ids:
+            append_chart_flowables(ch)
 
     if citations:
         story.append(Spacer(1, 8))
-        story.append(HRFlowable(width="100%", thickness=0.5, color=colors.HexColor("#E5E7EB")))
-        story.append(Paragraph(f"<font size='8' color='#4B5563'><b>Sources:</b> {', '.join(citations)}</font>", body_style))
+        story.append(Paragraph("Sources & Citations", h2_style))
+        for cite in citations:
+            story.append(Paragraph("• " + _sanitize_xml(cite), bullet_style))
 
     doc.build(story)
-    pdf_bytes = buffer.getvalue()
-    buffer.close()
+    pdf_bytes = pdf_buffer.getvalue()
 
-    # Save PDF to disk and MongoDB so /api/files/{id}/download works out of the box
-    safe_base = re.sub(r"[^a-zA-Z0-9_-]+", "_", title)[:40].strip("_") or "Analysis_Report"
-    unique_suffix = f"{int(time.time() * 1000)}-{random.randint(1000, 9999)}"
-    display_name = f"{safe_base}.pdf"
-    stored_name = f"{safe_base}-{unique_suffix}.pdf"
-    disk_path = os.path.join(UPLOAD_DIR, stored_name)
+    safe_slug = re.sub(r"[^a-zA-Z0-9_-]+", "_", (title or "Report"))[:45].strip("_") or "Report"
+    timestamp = datetime.utcnow().strftime("%Y%m%d_%H%M%S")
+    file_name = f"{safe_slug}_{timestamp}.pdf"
+    disk_path = os.path.join(GENERATED_DIR, file_name)
 
     with open(disk_path, "wb") as f:
         f.write(pdf_bytes)
 
-    now = datetime.utcnow()
-    from bson import Binary
-    file_record = {
-        "originalName": display_name,
-        "storedName": stored_name,
+    file_doc = {
+        "originalName": file_name,
         "extension": "pdf",
         "mimeType": "application/pdf",
         "size": len(pdf_bytes),
-        "formattedSize": f"{round(len(pdf_bytes) / 1024, 1)} KB",
-        "data": Binary(pdf_bytes),
         "filePath": disk_path,
-        "status": "Generated Report",
-        "extractionStatus": "completed",
+        "data": pdf_bytes,
         "extractedText": markdown_text,
-        "createdAt": now,
-        "updatedAt": now,
+        "pages": [{"pageNumber": 1, "label": "Generated Report", "text": markdown_text, "tables": []}],
+        "pageCount": 1,
+        "extractionStatus": "completed",
+        "createdAt": datetime.utcnow(),
     }
-    inserted = db.files.insert_one(file_record)
-    file_id = str(inserted.inserted_id)
+    res = db.files.insert_one(file_doc)
+    file_id = str(res.inserted_id)
 
     return {
         "fileId": file_id,
-        "fileName": display_name,
+        "fileName": file_name,
+        "size": len(pdf_bytes),
         "downloadUrl": f"/api/files/{file_id}/download",
     }

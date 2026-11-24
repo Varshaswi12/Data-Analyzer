@@ -2,276 +2,367 @@ import os
 import re
 import json
 import time
-from typing import List, Dict, Any, Tuple, Optional
+import urllib.request
+import urllib.error
+from typing import List, Dict, Any, Optional
 from google import genai
 from google.genai import types
-from openai import OpenAI
 
-COOLDOWNS: Dict[str, float] = {}
+GEMINI_PRIMARY_MODEL = "gemini-2.5-flash"
+GEMINI_LITE_MODEL = "gemini-2.5-flash-lite"
+OPENROUTER_MODEL = "nvidia/nemotron-3.5-lightning:free"
+GROQ_MODEL = "llama-3.3-70b-versatile"
 
-
-def _is_on_cooldown(provider_id: str) -> bool:
-    return COOLDOWNS.get(provider_id, 0) > time.time()
-
-
-def _set_cooldown(provider_id: str, seconds: int = 60) -> None:
-    COOLDOWNS[provider_id] = time.time() + seconds
+PROVIDER_COOLDOWN_SECONDS = 60
+_PROVIDER_COOLDOWNS: Dict[str, float] = {}
 
 
-def _build_provider_chain() -> List[Dict[str, Any]]:
-    chain = []
-    # 1. Gemini keys x active models (separate quota pools per key and per model)
-    gemini_keys = [
-        ("gemini-key1", os.getenv("GEMINI_API_KEY")),
-        ("gemini-key2", os.getenv("GEMINI_API_KEY_2")),
-    ]
-    for key_label, key_val in gemini_keys:
-        if key_val:
-            for model in ["gemini-2.5-flash", "gemini-3.5-flash-lite"]:
-                chain.append({
-                    "id": f"{key_label}:{model}",
-                    "type": "gemini",
-                    "api_key": key_val,
-                    "model": model,
-                    "max_context": 900_000,
-                })
+def _get_gemini_api_keys() -> List[str]:
+    keys: List[str] = []
+    for env_name in ("GEMINI_API_KEY", "GEMINI_API_KEY_1", "GEMINI_API_KEY_2", "GEMINI_API_KEY_3"):
+        val = (os.getenv(env_name) or "").strip()
+        if val and val not in keys:
+            keys.append(val)
+    extra = (os.getenv("GEMINI_API_KEYS") or "").strip()
+    if extra:
+        for item in extra.split(","):
+            val = item.strip()
+            if val and val not in keys:
+                keys.append(val)
+    return keys
 
-    # 2. OpenRouter free models
-    or_key = os.getenv("OPENROUTER_API_KEY")
-    if or_key:
-        for model, ctx in [
-            ("nvidia/nemotron-3.5-lightning:free", 900_000),
-            ("openrouter/free", 180_000),
-        ]:
-            chain.append({
-                "id": f"openrouter:{model}",
-                "type": "openai_compat",
-                "base_url": "https://openrouter.ai/api/v1",
-                "api_key": or_key,
-                "model": model,
-                "max_context": ctx,
-            })
 
-    # 3. Groq ultra-fast fallback
-    groq_key = os.getenv("GROQ_API_KEY")
+def _is_in_cooldown(provider_id: str) -> bool:
+    until = _PROVIDER_COOLDOWNS.get(provider_id, 0.0)
+    if until > time.time():
+        return True
+    if provider_id in _PROVIDER_COOLDOWNS:
+        del _PROVIDER_COOLDOWNS[provider_id]
+    return False
+
+
+def _mark_cooldown(provider_id: str, seconds: int = PROVIDER_COOLDOWN_SECONDS) -> None:
+    _PROVIDER_COOLDOWNS[provider_id] = time.time() + seconds
+
+
+def _is_retryable_or_quota_error(err: Exception) -> bool:
+    msg = str(err).lower()
+    retry_signals = (
+        "429", "quota", "rate limit", "rate_limit", "resource_exhausted",
+        "too many requests", "500", "502", "503", "504", "overloaded",
+        "timeout", "temporarily unavailable", "api key not valid", "expired",
+    )
+    return any(sig in msg for sig in retry_signals)
+
+
+def _call_gemini_json(api_key: str, model_name: str, system_prompt: str, user_prompt: str) -> str:
+    client = genai.Client(api_key=api_key)
+    response = client.models.generate_content(
+        model=model_name,
+        contents=user_prompt,
+        config=types.GenerateContentConfig(
+            system_instruction=system_prompt,
+            temperature=0.25,
+            response_mime_type="application/json",
+        ),
+    )
+    return response.text or ""
+
+
+def _call_openai_compatible_json(
+    url: str,
+    api_key: str,
+    model_name: str,
+    system_prompt: str,
+    user_prompt: str,
+    extra_headers: Optional[Dict[str, str]] = None,
+) -> str:
+    headers = {
+        "Content-Type": "application/json",
+        "Authorization": f"Bearer {api_key}",
+    }
+    if extra_headers:
+        headers.update(extra_headers)
+
+    payload = {
+        "model": model_name,
+        "temperature": 0.25,
+        "response_format": {"type": "json_object"},
+        "messages": [
+            {"role": "system", "content": system_prompt},
+            {"role": "user", "content": user_prompt},
+        ],
+    }
+
+    req = urllib.request.Request(
+        url,
+        data=json.dumps(payload).encode("utf-8"),
+        headers=headers,
+        method="POST",
+    )
+
+    try:
+        with urllib.request.urlopen(req, timeout=60) as resp:
+            body = json.loads(resp.read().decode("utf-8"))
+            return body["choices"][0]["message"]["content"]
+    except urllib.error.HTTPError as http_err:
+        err_body = http_err.read().decode("utf-8", errors="replace")
+        raise RuntimeError(f"HTTP {http_err.code}: {err_body[:300]}")
+
+
+def _generate_with_multi_provider_fallback(
+    system_prompt: str,
+    user_prompt: str,
+    force_retry_cooled: bool = False,
+) -> tuple[str, List[str]]:
+    attempts_tried: List[str] = []
+    errors: List[str] = []
+
+    gemini_keys = _get_gemini_api_keys()
+    for idx, key in enumerate(gemini_keys):
+        key_label = f"gemini-key-{idx + 1}"
+        for model_name in (GEMINI_PRIMARY_MODEL, GEMINI_LITE_MODEL):
+            provider_id = f"{key_label}:{model_name}"
+            if not force_retry_cooled and _is_in_cooldown(provider_id):
+                continue
+            try:
+                attempts_tried.append(provider_id)
+                raw_text = _call_gemini_json(key, model_name, system_prompt, user_prompt)
+                if raw_text and raw_text.strip():
+                    return raw_text, attempts_tried
+            except Exception as e:
+                errors.append(f"{provider_id} -> {str(e)[:180]}")
+                if _is_retryable_or_quota_error(e):
+                    _mark_cooldown(provider_id)
+                continue
+
+    openrouter_key = (os.getenv("OPENROUTER_API_KEY") or "").strip()
+    if openrouter_key:
+        provider_id = f"openrouter:{OPENROUTER_MODEL}"
+        if force_retry_cooled or not _is_in_cooldown(provider_id):
+            try:
+                attempts_tried.append(provider_id)
+                raw_text = _call_openai_compatible_json(
+                    url="https://openrouter.ai/api/v1/chat/completions",
+                    api_key=openrouter_key,
+                    model_name=OPENROUTER_MODEL,
+                    system_prompt=system_prompt,
+                    user_prompt=user_prompt,
+                    extra_headers={
+                        "HTTP-Referer": "http://localhost:3000",
+                        "X-Title": "FileSpace AI Workspace",
+                    },
+                )
+                if raw_text and raw_text.strip():
+                    return raw_text, attempts_tried
+            except Exception as e:
+                errors.append(f"{provider_id} -> {str(e)[:180]}")
+                if _is_retryable_or_quota_error(e):
+                    _mark_cooldown(provider_id)
+
+    groq_key = (os.getenv("GROQ_API_KEY") or "").strip()
     if groq_key:
-        chain.append({
-            "id": "groq:llama-3.3-70b-versatile",
-            "type": "openai_compat",
-            "base_url": "https://api.groq.com/openai/v1",
-            "api_key": groq_key,
-            "model": "llama-3.3-70b-versatile",
-            "max_context": 110_000,
-        })
+        provider_id = f"groq:{GROQ_MODEL}"
+        if force_retry_cooled or not _is_in_cooldown(provider_id):
+            try:
+                attempts_tried.append(provider_id)
+                raw_text = _call_openai_compatible_json(
+                    url="https://api.groq.com/openai/v1/chat/completions",
+                    api_key=groq_key,
+                    model_name=GROQ_MODEL,
+                    system_prompt=system_prompt,
+                    user_prompt=user_prompt,
+                )
+                if raw_text and raw_text.strip():
+                    return raw_text, attempts_tried
+            except Exception as e:
+                errors.append(f"{provider_id} -> {str(e)[:180]}")
+                if _is_retryable_or_quota_error(e):
+                    _mark_cooldown(provider_id)
 
-    return chain
+    if not force_retry_cooled and not attempts_tried:
+        return _generate_with_multi_provider_fallback(
+            system_prompt, user_prompt, force_retry_cooled=True
+        )
+
+    raise RuntimeError(
+        "All configured LLM providers failed or hit rate limits. Details: " + " | ".join(errors)
+    )
 
 
-def _call_single_turn(
-    system_instruction: str,
-    messages: List[Dict[str, str]],
-    est_tokens: int,
-    temperature: float = 0.2,
-) -> Tuple[str, bool, str]:
-    """Returns (text, is_truncated, provider_id)."""
-    chain = _build_provider_chain()
-    if not chain:
-        raise ValueError("No API keys configured in .env (GEMINI_API_KEY, OPENROUTER_API_KEY, or GROQ_API_KEY).")
+def _extract_json_object(raw_text: str) -> Dict[str, Any]:
+    cleaned = raw_text.strip()
+    if cleaned.startswith("```"):
+        cleaned = re.sub(r"^```(?:json)?\s*", "", cleaned)
+        cleaned = re.sub(r"\s*```$", "", cleaned)
 
-    last_error = None
-    for provider in chain:
-        pid = provider["id"]
-        if est_tokens > provider["max_context"] or _is_on_cooldown(pid):
+    try:
+        return json.loads(cleaned)
+    except json.JSONDecodeError:
+        match = re.search(r"\{[\s\S]*\}", cleaned)
+        if match:
+            return json.loads(match.group(0))
+        raise
+
+
+def build_document_context(files: List[Dict[str, Any]], max_chars_per_file: int = 24000) -> str:
+    if not files:
+        return "NO FILES AVAILABLE IN WORKSPACE."
+
+    context_blocks = []
+    for f in files:
+        name = f.get("originalName", "Unknown File")
+        ext = f.get("extension", "")
+        text = (f.get("extractedText") or "").strip()
+        if not text:
+            text = "[No extractable text found in this file.]"
+        elif len(text) > max_chars_per_file:
+            text = text[:max_chars_per_file] + "\n... [TRUNCATED DUE TO LENGTH]"
+
+        context_blocks.append(f"=== SOURCE FILE: {name} (.{ext}) ===\n{text}\n=== END OF {name} ===")
+
+    return "\n\n".join(context_blocks)
+
+
+def _ensure_inline_chart_anchors(markdown_text: str, charts: List[Dict[str, Any]]) -> str:
+    """
+    Guarantees every chart in `charts` has an inline `[[CHART:id]]` marker inside
+    the markdown text near where its title/metric is discussed, so charts are
+    NEVER dumped at the bottom of the report.
+    """
+    if not charts:
+        return markdown_text
+
+    text = markdown_text or ""
+    for ch in charts:
+        cid = ch.get("id", "")
+        if not cid:
+            continue
+        anchor = f"[[CHART:{cid}]]"
+        if anchor in text:
             continue
 
-        try:
-            if provider["type"] == "gemini":
-                client = genai.Client(api_key=provider["api_key"])
-                prompt_text = "\n\n".join(
-                    f"{m['role'].upper()}:\n{m['content']}" for m in messages
-                )
-                resp = client.models.generate_content(
-                    model=provider["model"],
-                    contents=prompt_text,
-                    config=types.GenerateContentConfig(
-                        system_instruction=system_instruction,
-                        temperature=temperature,
-                        automatic_function_calling=types.AutomaticFunctionCallingConfig(disable=True),
-                    ),
-                )
-                text = resp.text or ""
-                if not text.strip():
-                    raise RuntimeError(f"Empty response returned by {pid}")
-                finish_reason = ""
-                if resp.candidates and resp.candidates[0].finish_reason:
-                    finish_reason = str(resp.candidates[0].finish_reason)
-                is_truncated = "MAX_TOKENS" in finish_reason.upper()
-                return text, is_truncated, pid
+        # Try to insert right after the heading/paragraph mentioning the chart title
+        title = (ch.get("title") or "").strip()
+        inserted = False
+        if title:
+            lines = text.split("\n")
+            for idx, line in enumerate(lines):
+                if title.lower() in line.lower() and not line.strip().startswith("|"):
+                    lines.insert(idx + 1, f"\n{anchor}\n")
+                    text = "\n".join(lines)
+                    inserted = True
+                    break
 
-            else:
-                client = OpenAI(base_url=provider["base_url"], api_key=provider["api_key"])
-                oai_messages = [{"role": "system", "content": system_instruction}] + messages
-                resp = client.chat.completions.create(
-                    model=provider["model"],
-                    messages=oai_messages,
-                    temperature=temperature,
-                )
-                choice = resp.choices[0]
-                text = choice.message.content or ""
-                if not text.strip():
-                    raise RuntimeError(f"Empty response returned by {pid}")
-                is_truncated = (choice.finish_reason == "length")
-                return text, is_truncated, pid
+        if not inserted:
+            # Insert after the first major section/table instead of dumping at the very end
+            paragraphs = text.split("\n\n")
+            insert_pos = min(2, len(paragraphs))
+            paragraphs.insert(insert_pos, anchor)
+            text = "\n\n".join(paragraphs)
 
-        except Exception as e:
-            err_str = str(e)
-            if any(code in err_str for code in ["404", "NOT_FOUND", "no longer available"]):
-                _set_cooldown(pid, 86400)
-                last_error = e
-                print(f"[Agent Fallback] {pid} unavailable (404), switching to next model...")
-                continue
-            if any(code in err_str for code in [
-                "429", "413", "500", "502", "503", "504",
-                "RESOURCE_EXHAUSTED", "rate", "quota", "overloaded", "timeout", "Empty response"
-            ]):
-                _set_cooldown(pid, 60)
-                last_error = e
-                print(f"[Agent Fallback] {pid} hit quota/error, switching to next model...")
-                continue
-            raise
-
-    raise RuntimeError(f"All free-tier models exhausted or context too large. Last error: {last_error}")
-
-
-def _parse_structured_output(raw_output: str, fallback_prompt: str) -> Dict[str, Any]:
-    meta_match = re.search(
-        r"===METADATA_JSON===\s*(\{.*?\})\s*===CHARTS_JSON===",
-        raw_output,
-        re.DOTALL,
-    )
-    charts_match = re.search(
-        r"===CHARTS_JSON===\s*(\[.*?\])\s*===RESPONSE_MARKDOWN===",
-        raw_output,
-        re.DOTALL,
-    )
-
-    parsed_meta = {}
-    parsed_charts = []
-    markdown_body = raw_output.strip()
-
-    if meta_match:
-        try:
-            parsed_meta = json.loads(meta_match.group(1))
-        except Exception:
-            parsed_meta = {}
-
-    if charts_match:
-        try:
-            parsed_charts = json.loads(charts_match.group(1))
-        except Exception:
-            parsed_charts = []
-        markdown_body = raw_output[charts_match.end():].strip()
-    elif meta_match:
-        markdown_body = raw_output[meta_match.end():].strip()
-    else:
-        try:
-            parsed_meta = json.loads(raw_output)
-            markdown_body = parsed_meta.get("response", raw_output)
-        except Exception:
-            markdown_body = raw_output.strip()
-
-    return {
-        "goal": parsed_meta.get("goal") or fallback_prompt,
-        "plan": parsed_meta.get("plan") if isinstance(parsed_meta.get("plan"), list) else [],
-        "exportFormat": parsed_meta.get("exportFormat") or "none",
-        "citations": parsed_meta.get("citations") if isinstance(parsed_meta.get("citations"), list) else [],
-        "validated": bool(parsed_meta.get("validated", True)),
-        "charts": parsed_charts if isinstance(parsed_charts, list) else [],
-        "response": markdown_body or "No response generated.",
-    }
+    return text
 
 
 def run_document_agent(
     prompt: str,
     files: List[Dict[str, Any]],
-    history: List[Dict[str, Any]] = None,
+    history: List[Dict[str, Any]],
     previous_report: Optional[Dict[str, Any]] = None,
 ) -> Dict[str, Any]:
-    doc_context_parts = []
-    for index, f in enumerate(files):
-        extracted = f.get("extractedText", "")
-        content = extracted.strip() if extracted and extracted.strip() else "[No extractable text found — file may be a scanned image or binary]"
-        doc_context_parts.append(
-            f"=== SOURCE {index + 1}: {f.get('originalName', 'Document')} ({str(f.get('extension', '')).upper()}) ===\n{content}"
-        )
-    document_context = "\n\n".join(doc_context_parts)
+    doc_context = build_document_context(files)
 
-    recent_history = ""
-    if history:
-        recent_history = "\n".join(
-            [f"{m.get('role', 'user').upper()}: {m.get('content', '')}" for m in history[-8:]]
-        )
+    recent_history = history[-6:] if history else []
+    history_text = "\n".join(
+        [f"{m.get('role', 'user').upper()}: {m.get('content', '')}" for m in recent_history]
+    ) or "None (new conversation)"
 
-    prev_report_context = "None"
-    if previous_report:
-        prev_report_context = (
-            f"PREVIOUS CHARTS JSON:\n{json.dumps(previous_report.get('charts', []))}\n\n"
-            f"PREVIOUS REPORT MARKDOWN:\n{previous_report.get('content', '')}"
+    prev_report_block = "None"
+    if previous_report and previous_report.get("content"):
+        prev_report_block = (
+            f"PREVIOUS ASSISTANT OUTPUT:\n{previous_report['content']}\n\n"
+            f"PREVIOUS CHARTS JSON:\n{json.dumps(previous_report.get('charts', []), indent=2)}"
         )
 
-    system_instruction = (
-        "You are the FileSpace AI Workflow Agent. Follow this strict 4-stage pipeline for every request:\n"
-        "1. INTERPRET: Identify the user's goal, relevant source files, whether pie/bar charts are requested or helpful, and whether a downloadable PDF is needed ('pdf' or 'none').\n"
-        "2. PLAN: Formulate ordered analytical/composition steps.\n"
-        "3. EXECUTE: Analyze, compute exact numbers, and compose the response strictly using the provided SOURCE documents. If the user asks to modify a previous report, chart, or PDF, update the PREVIOUS GENERATED REPORT STATE accordingly.\n"
-        "4. VALIDATE: Verify every factual claim or calculation against the sources and attach exact source + anchor citations (e.g., [FileName - Page 2] or [IRIS.csv - Sheet: Sheet1]).\n\n"
-        "OUTPUT FORMAT (STRICTLY FOLLOW THESE 3 DELIMITED SECTIONS):\n"
-        "===METADATA_JSON===\n"
-        "{\n"
-        '  "goal": "Brief summary of user objective",\n'
-        '  "plan": ["Step 1...", "Step 2..."],\n'
-        '  "exportFormat": "pdf or none (set to pdf whenever user asks for a PDF report, downloadable file, or modified PDF)",\n'
-        '  "citations": ["FileName - Page 1"],\n'
-        '  "validated": true\n'
-        "}\n"
-        "===CHARTS_JSON===\n"
-        '[\n'
-        '  {"type": "bar", "title": "Chart Title", "labels": ["Category A", "Category B"], "values": [45, 55], "yLabel": "Score"}\n'
-        ']\n'
-        "(Return [] if no charts are requested or relevant. Supported types: 'bar' and 'pie'. Values must be pure numbers.)\n"
-        "===RESPONSE_MARKDOWN===\n"
-        "Write your complete, exhaustive Markdown report here with tables, headings, and inline citations. Never truncate early."
-    )
+    system_prompt = """You are FileSpace AI, an elite Data Analyst and Executive Report Architect (matching ChatGPT Data Analysis & Gemini Deep Research quality).
 
-    user_message = (
-        f"CONVERSATION HISTORY:\n{recent_history or 'None'}\n\n"
-        f"PREVIOUS GENERATED REPORT STATE (FOR FOLLOW-UP EDITS):\n{prev_report_context}\n\n"
-        f"AVAILABLE UPLOADED FILES ({len(files)}):\n{document_context or 'No files uploaded yet.'}\n\n"
-        f"USER PROMPT:\n{prompt}"
-    )
+YOUR CORE BEHAVIOR — ADAPT TO USER PROMPT INTENT & LENGTH:
+1. **Tailor Depth & Format to the User's Prompt:**
+   - **Short / Targeted Question** (e.g., "Which mandal has the lowest inspection rate?", "Total licensed outlets?", "Summarize in 3 bullets"):
+     Give a crisp, direct, high-signal answer first (1–3 sentences or a small table), include at most 1 chart ONLY if visual comparison adds clarity, and avoid bloated multi-page templates.
+   - **Full Data Analysis / Report / Audit Request** (e.g., "Analyze this Excel file", "Give me a detailed report with insights and charts"):
+     Deliver an executive-grade analytical report with:
+     - **Executive Takeaways (KPI Snapshot):** Bold bullet points highlighting totals, highest/lowest performers, averages, and anomalies with exact figures and percentages.
+     - **Structured Comparison Table:** Clean Markdown table comparing categories/entities with calculated rates, shares, or variances.
+     - **Thematic Deep-Dive Sections with Inline Charts:** Break the analysis into logical thematic sections (e.g., Volume Distribution, Coverage & Efficiency Gaps, Risk/Compliance Findings). Place the chart anchor `[[CHART:chart_1]]` **immediately inside the section** where that metric is analyzed, followed by sharp analytical commentary explaining *why* the numbers matter.
+     - **Actionable Recommendations:** Concrete, data-backed next steps tied to specific rows/entities in the dataset.
+   - **Follow-Up Modification Request:**
+     Preserve intact sections from the previous report and update only what the user asked to add, remove, or refine.
 
-    messages = [{"role": "user", "content": user_message}]
-    est_tokens = (len(system_instruction) + len(user_message)) // 4
+2. **CRITICAL RULE FOR INLINE CHARTS (`[[CHART:chart_id]]`):**
+   - NEVER put a "Visualizations" section at the end of the report, and NEVER group all charts at the bottom!
+   - Every chart object you define in `"charts"` MUST be embedded directly inside `"response_markdown"` using `[[CHART:chart_1]]`, `[[CHART:chart_2]]`, etc., right inside the paragraph/section explaining that specific insight.
+   - Immediately after `[[CHART:chart_id]]`, write 2–3 sentences interpreting what the chart reveals (e.g., outliers, ratios, concentration).
+   - Every label and numeric value in `"charts"` MUST come strictly from the source data (never fabricate numbers). Use `"pie"` for share/composition breakdowns (2–7 slices) and `"bar"` for comparing quantities or percentages across categories.
 
-    chunks = []
-    models_used = []
+3. **Zero-Hallucination & Grounding Rules:**
+   - Base every number, calculation, and claim strictly on the provided source documents.
+   - Cite sources inline using `[Filename - Page X]` or `[Filename - Sheet: Name]`.
+   - If a section of the dataset has hyphens (`-`), zeros, or missing values (such as unrecorded enforcement/contravention columns), note it briefly in 1–2 sentences—do NOT pad the report with filler paragraphs.
 
-    for _ in range(5):
-        chunk, is_truncated, pid = _call_single_turn(system_instruction, messages, est_tokens, temperature=0.2)
-        chunks.append(chunk)
-        if pid not in models_used:
-            models_used.append(pid)
+OUTPUT FORMAT:
+Return ONLY a valid JSON object matching this exact schema:
+{
+  "goal": "Concise summary of the user's exact request",
+  "intent_type": "quick_answer | analytical_report | modification",
+  "plan": ["Step 1", "Step 2"],
+  "export_format": "chat | pdf | both",
+  "charts": [
+    {
+      "id": "chart_1",
+      "type": "bar",
+      "title": "Descriptive Chart Title",
+      "x_label": "Category",
+      "y_label": "Metric",
+      "labels": ["Label A", "Label B"],
+      "values": [10, 20]
+    }
+  ],
+  "response_markdown": "Rich, well-structured Markdown with inline [[CHART:chart_1]] anchors placed inside the relevant analytical sections, clean Markdown tables, and inline [Source] citations.",
+  "citations": ["Filename - Sheet: Sheet1"],
+  "validated": true
+}"""
 
-        if not is_truncated:
-            break
+    user_prompt = f"""CONVERSATION HISTORY:
+{history_text}
 
-        messages.append({"role": "assistant", "content": chunk})
-        messages.append({
-            "role": "user",
-            "content": "Continue seamlessly from the exact word where you stopped without repeating anything."
-        })
-        est_tokens += (len(chunk) // 4) + 30
+PREVIOUS REPORT STATE:
+{prev_report_block}
 
-    result = _parse_structured_output("\n".join(chunks), prompt)
-    result["modelsUsed"] = models_used
-    return result
+USER PROMPT:
+{prompt}
+
+SOURCE DOCUMENTS:
+{doc_context}"""
+
+    raw_text, models_used = _generate_with_multi_provider_fallback(system_prompt, user_prompt)
+    parsed = _extract_json_object(raw_text)
+
+    charts = parsed.get("charts", [])
+    if not isinstance(charts, list):
+        charts = []
+
+    raw_markdown = parsed.get("response_markdown", "").strip()
+    enriched_markdown = _ensure_inline_chart_anchors(raw_markdown, charts)
+
+    return {
+        "goal": parsed.get("goal", prompt[:100]),
+        "intentType": parsed.get("intent_type", "analytical_report"),
+        "plan": parsed.get("plan", []),
+        "exportFormat": parsed.get("export_format", "chat"),
+        "charts": charts,
+        "response": enriched_markdown,
+        "citations": parsed.get("citations", []),
+        "validated": bool(parsed.get("validated", True)),
+        "modelsUsed": models_used,
+    }

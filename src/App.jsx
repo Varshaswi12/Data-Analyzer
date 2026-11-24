@@ -16,7 +16,10 @@ import {
   Mic,
   MicOff,
   Paperclip,
-  Send
+  Send,
+  ChevronDown,
+  ChevronRight,
+  XCircle
 } from 'lucide-react';
 
 // List of allowed document and dataset extensions
@@ -25,6 +28,372 @@ const ALLOWED_EXTENSIONS = [
   'ipynb', 'py', 'r',
   'csv', 'tsv', 'xlsx', 'xls', 'json', 'parquet', 'xml'
 ];
+
+// Helper to format **bold** and [Source] inline tags cleanly
+function renderInlineFormatting(text) {
+  const tokens = text.split(/(\*\*[^*]+\*\*|\[[^\]]+\.(?:xlsx|xls|csv|pdf|docx|doc|txt|json|ipynb)[^\]]*\])/gi);
+  return tokens.map((part, i) => {
+    if (part.startsWith('**') && part.endsWith('**')) {
+      return (
+        <strong key={i} className="font-semibold text-[#0f172a]">
+          {part.slice(2, -2)}
+        </strong>
+      );
+    }
+    if (part.startsWith('[') && part.endsWith(']')) {
+      return (
+        <span
+          key={i}
+          className="inline-block mx-0.5 px-1.5 py-0.5 rounded bg-[#eef4fc] text-[#3b5984] text-[11px] font-medium align-baseline"
+        >
+          {part.slice(1, -1)}
+        </span>
+      );
+    }
+    return <React.Fragment key={i}>{part}</React.Fragment>;
+  });
+}
+
+// Renders Markdown sections, styled tables, bullet lists, and INLINE [[CHART:id]] cards
+function RichReportRenderer({ content = '', charts = [] }) {
+  const chartMap = new Map();
+  (charts || []).forEach((ch, idx) => {
+    const id = ch.id || `chart_${idx + 1}`;
+    chartMap.set(id, ch);
+  });
+
+  const renderedIds = new Set();
+  const blocks = content.split(/(\[\[CHART:[^\]]+\]\])/g);
+
+  const renderMarkdownSegment = (segment, segKey) => {
+    const lines = segment.split('\n');
+    const elements = [];
+    let i = 0;
+
+    while (i < lines.length) {
+      const line = lines[i];
+      const trimmed = line.trim();
+
+      if (!trimmed) {
+        i++;
+        continue;
+      }
+
+      // Markdown Table
+      if (trimmed.startsWith('|')) {
+        const tableLines = [];
+        while (i < lines.length && lines[i].trim().startsWith('|')) {
+          tableLines.push(lines[i].trim());
+          i++;
+        }
+
+        const parsedRows = tableLines
+          .map((rowStr) =>
+            rowStr
+              .replace(/^\|/, '')
+              .replace(/\|$/, '')
+              .split('|')
+              .map((c) => c.trim())
+          )
+          .filter((cells) => !cells.every((c) => /^:?-{2,}:?$/.test(c)));
+
+        if (parsedRows.length > 0) {
+          const headers = parsedRows[0];
+          const bodyRows = parsedRows.slice(1);
+          elements.push(
+            <div
+              key={`${segKey}-tbl-${i}`}
+              className="my-3.5 overflow-x-auto rounded-xl border border-[#dce4ef] shadow-2xs"
+            >
+              <table className="min-w-full border-collapse text-left text-[12px]">
+                <thead>
+                  <tr className="bg-[#172033] text-white">
+                    {headers.map((h, hIdx) => (
+                      <th
+                        key={hIdx}
+                        className="px-3 py-2.5 font-semibold tracking-tight whitespace-nowrap border-r border-slate-700/60 last:border-r-0"
+                      >
+                        {h.replace(/\*\*/g, '')}
+                      </th>
+                    ))}
+                  </tr>
+                </thead>
+                <tbody className="divide-y divide-[#e6ecf4] bg-white">
+                  {bodyRows.map((row, rIdx) => {
+                    const isTotalRow = row.some((c) => /\*\*total\*\*/i.test(c) || /^total$/i.test(c));
+                    return (
+                      <tr
+                        key={rIdx}
+                        className={
+                          isTotalRow
+                            ? 'bg-[#eef4fc] font-semibold text-[#172033]'
+                            : rIdx % 2 === 1
+                            ? 'bg-[#f9fbfd]'
+                            : 'bg-white'
+                        }
+                      >
+                        {row.map((cell, cIdx) => (
+                          <td
+                            key={cIdx}
+                            className="px-3 py-2 text-[#1e293b] border-r border-[#eef2f7] last:border-r-0 whitespace-nowrap"
+                          >
+                            {renderInlineFormatting(cell)}
+                          </td>
+                        ))}
+                      </tr>
+                    );
+                  })}
+                </tbody>
+              </table>
+            </div>
+          );
+        }
+        continue;
+      }
+
+      // Headings
+      if (trimmed.startsWith('#### ')) {
+        elements.push(
+          <h4 key={`${segKey}-h4-${i}`} className="text-[13.5px] font-bold text-[#1e293b] mt-4 mb-1.5">
+            {renderInlineFormatting(trimmed.slice(5))}
+          </h4>
+        );
+        i++;
+        continue;
+      }
+      if (trimmed.startsWith('### ')) {
+        elements.push(
+          <h3
+            key={`${segKey}-h3-${i}`}
+            className="text-[15px] font-bold text-[#172033] mt-5 mb-2 pb-1 border-b border-[#e8eef6]"
+          >
+            {renderInlineFormatting(trimmed.slice(4))}
+          </h3>
+        );
+        i++;
+        continue;
+      }
+      if (trimmed.startsWith('## ')) {
+        elements.push(
+          <h2 key={`${segKey}-h2-${i}`} className="text-[16.5px] font-bold text-[#172033] mt-5 mb-2">
+            {renderInlineFormatting(trimmed.slice(3))}
+          </h2>
+        );
+        i++;
+        continue;
+      }
+
+      // Bullet list group
+      if (trimmed.startsWith('- ') || trimmed.startsWith('* ')) {
+        const items = [];
+        while (
+          i < lines.length &&
+          (lines[i].trim().startsWith('- ') || lines[i].trim().startsWith('* '))
+        ) {
+          items.push(lines[i].trim().slice(2));
+          i++;
+        }
+        elements.push(
+          <ul key={`${segKey}-ul-${i}`} className="my-2.5 space-y-1.5 pl-4 list-disc marker:text-[#4f7db8]">
+            {items.map((item, liIdx) => (
+              <li key={liIdx} className="text-[13.5px] leading-relaxed text-[#273449]">
+                {renderInlineFormatting(item)}
+              </li>
+            ))}
+          </ul>
+        );
+        continue;
+      }
+
+      // Numbered list group
+      if (/^\d+\.\s+/.test(trimmed)) {
+        const items = [];
+        while (i < lines.length && /^\d+\.\s+/.test(lines[i].trim())) {
+          items.push(lines[i].trim().replace(/^\d+\.\s+/, ''));
+          i++;
+        }
+        elements.push(
+          <ol key={`${segKey}-ol-${i}`} className="my-2.5 space-y-1.5 pl-5 list-decimal marker:font-semibold marker:text-[#4f7db8]">
+            {items.map((item, liIdx) => (
+              <li key={liIdx} className="text-[13.5px] leading-relaxed text-[#273449]">
+                {renderInlineFormatting(item)}
+              </li>
+            ))}
+          </ol>
+        );
+        continue;
+      }
+
+      // Regular paragraph
+      elements.push(
+        <p key={`${segKey}-p-${i}`} className="text-[13.5px] leading-relaxed text-[#273449] my-2">
+          {renderInlineFormatting(trimmed)}
+        </p>
+      );
+      i++;
+    }
+
+    return elements;
+  };
+
+  const renderChartCard = (chart, key) => (
+    <div
+      key={key}
+      className="my-4 rounded-xl border border-[#d6e2f2] bg-[#f8fafd] p-3.5 shadow-2xs max-w-xl"
+    >
+      <div className="flex items-center justify-between mb-2">
+        <p className="text-[12px] font-bold text-[#172033]">{chart.title}</p>
+        <span className="text-[10px] font-semibold uppercase tracking-wider text-[#5b708f] bg-white border border-[#e1e8f2] px-2 py-0.5 rounded-md">
+          {chart.type || 'chart'}
+        </span>
+      </div>
+      {chart.imageBase64 && (
+        <img
+          src={chart.imageBase64}
+          alt={chart.title}
+          className="w-full h-auto rounded-lg bg-white border border-slate-100"
+        />
+      )}
+    </div>
+  );
+
+  return (
+    <div>
+      {blocks.map((block, idx) => {
+        const match = block.match(/^\[\[CHART:([^\]]+)\]\]$/);
+        if (match) {
+          const cid = match[1].trim();
+          const chartObj = chartMap.get(cid);
+          if (chartObj) {
+            renderedIds.add(cid);
+            return renderChartCard(chartObj, `inline-chart-${cid}-${idx}`);
+          }
+          return null;
+        }
+        return <React.Fragment key={`seg-${idx}`}>{renderMarkdownSegment(block, `seg-${idx}`)}</React.Fragment>;
+      })}
+
+      {/* Fallback only for older saved messages that predated inline [[CHART:...]] anchors */}
+      {charts &&
+        charts
+          .filter((ch, idx) => !renderedIds.has(ch.id || `chart_${idx + 1}`))
+          .map((ch, idx) => renderChartCard(ch, `fallback-chart-${idx}`))}
+    </div>
+  );
+}
+
+// Reusable ChatGPT-style collapsible execution dropdown component
+function ExecutionDropdown({
+  steps = [],
+  totalSeconds = null,
+  isRunning = false,
+  activeElapsed = '0.0',
+  hasError = false
+}) {
+  const [isOpen, setIsOpen] = useState(false);
+
+  if (!steps || steps.length === 0) return null;
+
+  const runningStep = steps.find((s) => s.status === 'running');
+  const failedStep = steps.find((s) => s.status === 'failed');
+  const lastStep = steps[steps.length - 1];
+
+  let headerText = '';
+  if (isRunning && runningStep) {
+    headerText = `${runningStep.label} (${activeElapsed}s)`;
+  } else if (failedStep || hasError) {
+    headerText = `Failed at "${failedStep ? failedStep.label.replace(/^Failed:\s*/i, '') : lastStep?.label}"${
+      totalSeconds != null ? ` • ${totalSeconds}s` : ''
+    }`;
+  } else {
+    headerText = `Completed ${steps.length} step${steps.length > 1 ? 's' : ''}${
+      totalSeconds != null ? ` in ${totalSeconds}s` : ''
+    }`;
+  }
+
+  return (
+    <div className="mb-2.5">
+      <button
+        type="button"
+        onClick={() => setIsOpen((prev) => !prev)}
+        className={`inline-flex items-center gap-1.5 rounded-lg px-2 py-1 text-[11.5px] font-medium transition-colors cursor-pointer ${
+          failedStep || hasError
+            ? 'text-red-600 hover:bg-red-50/80'
+            : 'text-[#64748b] hover:bg-[#f1f5f9] hover:text-[#1e293b]'
+        }`}
+      >
+        {isRunning ? (
+          <Loader2 className="w-3.5 h-3.5 animate-spin text-[#4f7db8] shrink-0" />
+        ) : failedStep || hasError ? (
+          <XCircle className="w-3.5 h-3.5 text-red-500 shrink-0" />
+        ) : null}
+
+        <span className={isRunning ? 'animate-pulse font-semibold text-[#334155]' : ''}>
+          {headerText}
+        </span>
+
+        {isOpen ? (
+          <ChevronDown className="w-3.5 h-3.5 opacity-70 shrink-0" />
+        ) : (
+          <ChevronRight className="w-3.5 h-3.5 opacity-70 shrink-0" />
+        )}
+      </button>
+
+      {isOpen && (
+        <div className="mt-1.5 ml-1 pl-3 border-l-2 border-[#e2e8f0] space-y-1.5 py-1">
+          {steps.map((step, idx) => {
+            const isStepRunning = step.status === 'running';
+            const isStepFailed = step.status === 'failed';
+            return (
+              <div key={step.stepId || idx} className="text-[11.5px]">
+                <div className="flex items-center justify-between gap-4">
+                  <div className="flex items-center gap-2 truncate">
+                    {isStepRunning ? (
+                      <Loader2 className="w-3 h-3 animate-spin text-[#4f7db8] shrink-0" />
+                    ) : isStepFailed ? (
+                      <XCircle className="w-3 h-3 text-red-500 shrink-0" />
+                    ) : (
+                      <CheckCircle2 className="w-3 h-3 text-[#2d6a4f] shrink-0" />
+                    )}
+                    <span
+                      className={`truncate ${
+                        isStepFailed
+                          ? 'font-semibold text-red-600'
+                          : isStepRunning
+                          ? 'font-semibold text-[#1e293b]'
+                          : 'text-[#475569]'
+                      }`}
+                    >
+                      {step.label}
+                    </span>
+                  </div>
+
+                  <span
+                    className={`shrink-0 font-mono text-[10.5px] ${
+                      isStepFailed
+                        ? 'text-red-600 font-semibold'
+                        : isStepRunning
+                        ? 'text-[#2b5ea8] font-semibold'
+                        : 'text-[#64748b]'
+                    }`}
+                  >
+                    {isStepRunning ? `${activeElapsed}s...` : `${step.duration}s`}
+                  </span>
+                </div>
+
+                {isStepFailed && step.error && (
+                  <p className="mt-1 ml-5 text-[11px] text-red-600 bg-red-50 border border-red-100 rounded-md px-2 py-1">
+                    {step.error}
+                  </p>
+                )}
+              </div>
+            );
+          })}
+        </div>
+      )}
+    </div>
+  );
+}
 
 export default function App() {
   const [uploadedFiles, setUploadedFiles] = useState([]);
@@ -41,6 +410,11 @@ export default function App() {
   const [conversations, setConversations] = useState([]);
   const [activeConversationId, setActiveConversationId] = useState(null);
   const [messages, setMessages] = useState([]);
+
+  // Live Task Execution & Timestamp Tracking
+  const [liveSteps, setLiveSteps] = useState([]);
+  const [activeStepStart, setActiveStepStart] = useState(null);
+  const [nowTick, setNowTick] = useState(Date.now());
 
   const [dbStatus, setDbStatus] = useState({
     connected: false,
@@ -60,7 +434,16 @@ export default function App() {
 
   useEffect(() => {
     chatEndRef.current?.scrollIntoView({ behavior: 'smooth' });
-  }, [messages, isSubmitting]);
+  }, [messages, isSubmitting, liveSteps]);
+
+  // Live 100ms ticker for active task elapsed time
+  useEffect(() => {
+    if (!isSubmitting) return;
+    const interval = setInterval(() => {
+      setNowTick(Date.now());
+    }, 100);
+    return () => clearInterval(interval);
+  }, [isSubmitting]);
 
   const toggleVoiceRecording = () => {
     if (isRecording) {
@@ -168,7 +551,6 @@ export default function App() {
     fetchConversations();
   }, []);
 
-  // Validate selected files and stage them (do NOT upload until prompt is submitted)
   const handleStageFiles = (files) => {
     if (!files || files.length === 0) return;
 
@@ -224,7 +606,7 @@ export default function App() {
     }
   };
 
-  // Submit prompt + any staged files (triggered by Enter key or Send prompt button)
+  // Submit prompt + any staged files with ChatGPT-style single-step progress + failure reporting
   const handleSubmitWorkflow = async () => {
     const trimmedPrompt = promptText.trim();
 
@@ -235,17 +617,41 @@ export default function App() {
 
     if (isSubmitting) return;
 
+    let trackedSteps = [];
+    let currentUploadStart = null;
+
     try {
       setIsSubmitting(true);
       setErrorMessage(null);
       setSuccessMessage(null);
+      setLiveSteps([]);
 
       let newlyUploadedIds = [];
+      const filesToUpload = [...stagedFiles];
 
-      // 1. Upload staged files to MongoDB first (only now that prompt is provided)
-      if (stagedFiles.length > 0) {
+      const userMsg = {
+        role: 'user',
+        content: trimmedPrompt,
+        attachedNames: filesToUpload.map((f) => f.name)
+      };
+      setMessages((prev) => [...prev, userMsg]);
+      setPromptText('');
+
+      if (filesToUpload.length > 0) {
+        currentUploadStart = performance.now();
+        setActiveStepStart(Date.now());
+        trackedSteps = [
+          {
+            stepId: 'upload',
+            label: `Uploading & parsing ${filesToUpload.length} attached file(s)`,
+            status: 'running',
+            duration: null
+          }
+        ];
+        setLiveSteps([...trackedSteps]);
+
         const formData = new FormData();
-        stagedFiles.forEach((file) => {
+        filesToUpload.forEach((file) => {
           formData.append('files', file);
         });
 
@@ -253,11 +659,34 @@ export default function App() {
           method: 'POST',
           body: formData
         });
-        const uploadResult = await uploadRes.json();
+        const uploadResult = await uploadRes.json().catch(() => ({}));
 
         if (!uploadRes.ok || !uploadResult.success) {
-          throw new Error(uploadResult.message || 'Failed to upload attached files to MongoDB.');
+          const uploadDur = Number(((performance.now() - currentUploadStart) / 1000).toFixed(2));
+          const failReason = uploadResult.detail || uploadResult.message || 'Failed to upload attached files.';
+          trackedSteps = [
+            {
+              stepId: 'upload',
+              label: `Failed: Uploading & parsing ${filesToUpload.length} attached file(s)`,
+              error: failReason,
+              status: 'failed',
+              duration: uploadDur
+            }
+          ];
+          setLiveSteps([...trackedSteps]);
+          throw new Error(failReason);
         }
+
+        const uploadSec = Number(((performance.now() - currentUploadStart) / 1000).toFixed(2));
+        trackedSteps = [
+          {
+            stepId: 'upload',
+            label: `Uploaded & extracted ${filesToUpload.length} file(s)`,
+            status: 'done',
+            duration: uploadSec
+          }
+        ];
+        setLiveSteps([...trackedSteps]);
 
         newlyUploadedIds = (uploadResult.files || []).map((f) => f.id);
         setStagedFiles([]);
@@ -265,17 +694,7 @@ export default function App() {
         await checkHealth();
       }
 
-      // Optimistically render user message in chat
-      const userMsg = {
-        role: 'user',
-        content: trimmedPrompt,
-        attachedNames: stagedFiles.map((f) => f.name)
-      };
-      setMessages((prev) => [...prev, userMsg]);
-      setPromptText('');
-
-      // 2. Send prompt + fileIds to backend AI Agent (/api/chat)
-      const chatRes = await fetch('/api/chat', {
+      const streamRes = await fetch('/api/chat/stream', {
         method: 'POST',
         headers: { 'Content-Type': 'application/json' },
         body: JSON.stringify({
@@ -285,39 +704,149 @@ export default function App() {
         })
       });
 
-      const chatData = await chatRes.json();
-
-      if (!chatRes.ok || !chatData.success) {
-        throw new Error(chatData.detail || chatData.message || 'Agent failed to process your prompt.');
+      if (!streamRes.ok || !streamRes.body) {
+        const errBody = await streamRes.json().catch(() => ({}));
+        throw new Error(errBody.detail || errBody.message || 'Agent failed to process your prompt.');
       }
 
-      if (chatData.conversation?._id) {
-        setActiveConversationId(chatData.conversation._id);
-      }
+      const reader = streamRes.body.getReader();
+      const decoder = new TextDecoder('utf-8');
+      let buffer = '';
 
-      if (Array.isArray(chatData.conversation?.messages)) {
-        setMessages(chatData.conversation.messages);
-      } else if (chatData.reply) {
-        setMessages((prev) => [
-          ...prev,
-          { role: 'assistant', content: chatData.reply, workflowMeta: chatData.meta }
-        ]);
-      }
+      while (true) {
+        const { value, done } = await reader.read();
+        if (done) break;
 
-      if (chatData.generatedPdf) {
-        await fetchFiles();
-      }
+        buffer += decoder.decode(value, { stream: true });
+        const events = buffer.split('\n\n');
+        buffer = events.pop() || '';
 
-      await fetchConversations();
+        for (const rawEvent of events) {
+          const line = rawEvent
+            .split('\n')
+            .find((l) => l.startsWith('data: '));
+          if (!line) continue;
+
+          const eventData = JSON.parse(line.slice(6));
+
+          if (eventData.type === 'step_start') {
+            setActiveStepStart(Date.now());
+            trackedSteps = [
+              ...trackedSteps.filter((s) => s.stepId !== eventData.stepId),
+              {
+                stepId: eventData.stepId,
+                label: eventData.label,
+                status: 'running',
+                duration: null
+              }
+            ];
+            setLiveSteps([...trackedSteps]);
+          } else if (eventData.type === 'step_done') {
+            setActiveStepStart(null);
+            trackedSteps = trackedSteps.map((s) =>
+              s.stepId === eventData.stepId
+                ? {
+                    ...s,
+                    label: eventData.label,
+                    status: 'done',
+                    duration: eventData.duration
+                  }
+                : s
+            );
+            setLiveSteps([...trackedSteps]);
+          } else if (eventData.type === 'step_failed') {
+            setActiveStepStart(null);
+            const uploadStep = trackedSteps.find((s) => s.stepId === 'upload');
+            const mergedSteps = [
+              ...(uploadStep ? [uploadStep] : []),
+              ...(eventData.executionSteps || [])
+            ];
+            trackedSteps = mergedSteps;
+            setLiveSteps([...mergedSteps]);
+
+            setMessages((prev) => [
+              ...prev,
+              {
+                role: 'assistant',
+                content: `Execution stopped because a step failed:\n${eventData.detail}`,
+                workflowMeta: {
+                  executionSteps: mergedSteps,
+                  totalSeconds: eventData.totalSeconds,
+                  failed: true
+                }
+              }
+            ]);
+            setLiveSteps([]);
+            setErrorMessage(eventData.detail);
+            return;
+          } else if (eventData.type === 'complete') {
+            const uploadStep = trackedSteps.find((s) => s.stepId === 'upload');
+            const finalSteps = [
+              ...(uploadStep ? [uploadStep] : []),
+              ...(eventData.executionSteps || [])
+            ];
+
+            if (eventData.conversation?._id) {
+              setActiveConversationId(eventData.conversation._id);
+            }
+            if (Array.isArray(eventData.conversation?.messages)) {
+              const updatedMsgs = eventData.conversation.messages.map((m, idx, arr) =>
+                idx === arr.length - 1 && m.role === 'assistant'
+                  ? {
+                      ...m,
+                      workflowMeta: {
+                        ...m.workflowMeta,
+                        executionSteps: finalSteps
+                      }
+                    }
+                  : m
+              );
+              setMessages(updatedMsgs);
+            } else if (eventData.reply) {
+              setMessages((prev) => [
+                ...prev,
+                {
+                  role: 'assistant',
+                  content: eventData.reply,
+                  workflowMeta: { ...eventData.meta, executionSteps: finalSteps }
+                }
+              ]);
+            }
+
+            setLiveSteps([]);
+            if (eventData.generatedPdf) {
+              await fetchFiles();
+            }
+            await fetchConversations();
+          } else if (eventData.type === 'error') {
+            throw new Error(eventData.detail || 'Agent execution error.');
+          }
+        }
+      }
     } catch (err) {
       console.error('Workflow submission error:', err);
-      setErrorMessage(err.message || 'Unable to reach backend server.');
+      const errMsg = err.message || 'Unable to reach backend server.';
+      setErrorMessage(errMsg);
+      if (trackedSteps.length > 0) {
+        setMessages((prev) => [
+          ...prev,
+          {
+            role: 'assistant',
+            content: `Task failed: ${errMsg}`,
+            workflowMeta: {
+              executionSteps: trackedSteps,
+              failed: true
+            }
+          }
+        ]);
+        setLiveSteps([]);
+      }
     } finally {
       setIsSubmitting(false);
+      setActiveStepStart(null);
     }
   };
 
-  // Submit on Enter (allow Shift+Enter for new lines)
   const handlePromptKeyDown = (e) => {
     if (e.key === 'Enter' && !e.shiftKey) {
       e.preventDefault();
@@ -332,6 +861,7 @@ export default function App() {
       if (res.ok && data.success && data.conversation) {
         setActiveConversationId(data.conversation._id);
         setMessages(data.conversation.messages || []);
+        setLiveSteps([]);
         setActiveTab('chat');
       }
     } catch {
@@ -344,6 +874,7 @@ export default function App() {
     setMessages([]);
     setPromptText('');
     setStagedFiles([]);
+    setLiveSteps([]);
     setErrorMessage(null);
     setSuccessMessage(null);
     setActiveTab('chat');
@@ -431,6 +962,9 @@ export default function App() {
   );
 
   const canSubmit = promptText.trim().length > 0 && !isSubmitting;
+  const activeElapsedSeconds = activeStepStart
+    ? ((nowTick - activeStepStart) / 1000).toFixed(1)
+    : '0.0';
 
   return (
     <div className="h-screen w-full bg-[#eef1f5] flex flex-col md:flex-row overflow-hidden">
@@ -448,7 +982,7 @@ export default function App() {
             </div>
           </div>
 
-          {/* + New chat / attach files button */}
+          {/* + New task button */}
           <button
             onClick={handleNewChat}
             disabled={isSubmitting}
@@ -660,45 +1194,39 @@ export default function App() {
           {activeTab === 'chat' && (
             <div className="flex-1 flex flex-col justify-between gap-4">
               {/* Conversation Messages Feed */}
-              {messages.length > 0 && (
-                <div className="space-y-4 mb-4 max-h-[52vh] overflow-y-auto pr-1">
+              {(messages.length > 0 || isSubmitting) && (
+                <div className="space-y-4 mb-4 max-h-[56vh] overflow-y-auto pr-1">
                   {messages.map((msg, index) => (
                     <div
                       key={index}
-                      className={`rounded-2xl p-4 md:p-5 ${
+                      className={`rounded-2xl p-4 md:p-6 ${
                         msg.role === 'user'
                           ? 'bg-[#172033] text-white ml-auto max-w-2xl shadow-sm'
-                          : 'bg-white border border-[#dce4ef] text-[#172033] mr-auto max-w-3xl shadow-[0_8px_24px_rgba(23,32,51,0.05)]'
+                          : 'bg-white border border-[#dce4ef] text-[#172033] mr-auto max-w-4xl shadow-[0_8px_24px_rgba(23,32,51,0.05)]'
                       }`}
                     >
                       <div className="text-[10px] font-semibold uppercase tracking-wider opacity-60 mb-1.5">
                         {msg.role === 'user' ? 'You' : 'FileSpace Agent'}
                       </div>
-                      <div className="text-[14px] leading-relaxed whitespace-pre-wrap">
-                        {msg.content}
-                      </div>
 
-                      {/* Inline Pie Charts & Bar Graphs */}
-                      {msg.workflowMeta?.charts?.length > 0 && (
-                        <div className="mt-4 grid grid-cols-1 md:grid-cols-2 gap-3">
-                          {msg.workflowMeta.charts.map((chart, chIdx) => (
-                            <div
-                              key={chart.id || chIdx}
-                              className="rounded-xl border border-[#dce4ef] bg-[#f8fafd] p-3"
-                            >
-                              <p className="text-[11px] font-semibold text-[#172033] mb-2">
-                                {chart.title}
-                              </p>
-                              {chart.imageBase64 && (
-                                <img
-                                  src={chart.imageBase64}
-                                  alt={chart.title}
-                                  className="w-full h-auto rounded-lg bg-white border border-slate-100"
-                                />
-                              )}
-                            </div>
-                          ))}
+                      {/* ChatGPT-style Single-Line Collapsible Execution Dropdown */}
+                      {msg.role === 'assistant' && msg.workflowMeta?.executionSteps?.length > 0 && (
+                        <ExecutionDropdown
+                          steps={msg.workflowMeta.executionSteps}
+                          totalSeconds={msg.workflowMeta.totalSeconds}
+                          hasError={Boolean(msg.workflowMeta.failed)}
+                        />
+                      )}
+
+                      {msg.role === 'user' ? (
+                        <div className="text-[14px] leading-relaxed whitespace-pre-wrap">
+                          {msg.content}
                         </div>
+                      ) : (
+                        <RichReportRenderer
+                          content={msg.content}
+                          charts={msg.workflowMeta?.charts || []}
+                        />
                       )}
 
                       {/* Downloadable PDF Report Card */}
@@ -713,7 +1241,7 @@ export default function App() {
                                 {msg.workflowMeta.generatedPdf.fileName}
                               </p>
                               <p className="text-[10px] text-[#526783]">
-                                Complete report with charts · Ready to download
+                                Complete report with inline charts · Ready to download
                               </p>
                             </div>
                           </div>
@@ -731,7 +1259,7 @@ export default function App() {
                       )}
 
                       {msg.workflowMeta?.citations?.length > 0 && (
-                        <div className="mt-3 pt-2.5 border-t border-slate-100 flex flex-wrap gap-1.5">
+                        <div className="mt-4 pt-3 border-t border-slate-100 flex flex-wrap gap-1.5">
                           {msg.workflowMeta.citations.map((cite, cIdx) => (
                             <span
                               key={cIdx}
@@ -744,17 +1272,32 @@ export default function App() {
                       )}
                     </div>
                   ))}
+
+                  {/* Live ChatGPT-Style Single-Step Thinking Bubble */}
                   {isSubmitting && (
-                    <div className="bg-white border border-[#dce4ef] text-[#526783] rounded-2xl p-4 max-w-md flex items-center gap-2.5 text-[13px]">
-                      <Loader2 className="w-4 h-4 animate-spin text-[#4f7db8]" />
-                      <span>Extracting documents, generating charts & building report...</span>
+                    <div className="bg-white border border-[#dce4ef] text-[#172033] rounded-2xl px-4 py-3 mr-auto max-w-2xl shadow-[0_8px_24px_rgba(23,32,51,0.05)]">
+                      <div className="text-[10px] font-semibold uppercase tracking-wider opacity-60 mb-1">
+                        FileSpace Agent
+                      </div>
+                      {liveSteps.length > 0 ? (
+                        <ExecutionDropdown
+                          steps={liveSteps}
+                          isRunning={true}
+                          activeElapsed={activeElapsedSeconds}
+                        />
+                      ) : (
+                        <div className="inline-flex items-center gap-2 text-[12px] text-[#526783]">
+                          <Loader2 className="w-3.5 h-3.5 animate-spin text-[#4f7db8]" />
+                          <span>Starting task...</span>
+                        </div>
+                      )}
                     </div>
                   )}
                   <div ref={chatEndRef} />
                 </div>
               )}
 
-              {/* Prompt Input Box (Prompt Required + Enter to Submit) */}
+              {/* Clean Prompt Input Box */}
               <section className="mb-6 rounded-[22px] border border-[#dce4ef] bg-white p-4 md:p-5 shadow-[0_16px_40px_rgba(23,32,51,0.07)]">
                 <div className="flex items-center justify-between mb-2">
                   <label
@@ -768,7 +1311,7 @@ export default function App() {
                   </span>
                 </div>
 
-                {/* Staged / Attached File Chips (Pending Prompt Submission) */}
+                {/* Staged / Attached File Chips */}
                 {stagedFiles.length > 0 && (
                   <div className="mb-3 flex flex-wrap gap-2">
                     {stagedFiles.map((file, idx) => (
