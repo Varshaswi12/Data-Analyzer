@@ -62,7 +62,7 @@ def _call_gemini_json(api_key: str, model_name: str, system_prompt: str, user_pr
         contents=user_prompt,
         config=types.GenerateContentConfig(
             system_instruction=system_prompt,
-            temperature=0.25,
+            temperature=0.2,
             response_mime_type="application/json",
         ),
     )
@@ -86,7 +86,7 @@ def _call_openai_compatible_json(
 
     payload = {
         "model": model_name,
-        "temperature": 0.25,
+        "temperature": 0.2,
         "response_format": {"type": "json_object"},
         "messages": [
             {"role": "system", "content": system_prompt},
@@ -192,9 +192,10 @@ def _generate_with_multi_provider_fallback(
 
 def _extract_json_object(raw_text: str) -> Dict[str, Any]:
     cleaned = raw_text.strip()
-    if cleaned.startswith("```"):
-        cleaned = re.sub(r"^```(?:json)?\s*", "", cleaned)
-        cleaned = re.sub(r"\s*```$", "", cleaned)
+    fence = "\x60\x60\x60"
+    if cleaned.startswith(fence):
+        cleaned = re.sub(r"^\x60{3}(?:json)?\s*", "", cleaned)
+        cleaned = re.sub(r"\s*\x60{3}$", "", cleaned)
 
     try:
         return json.loads(cleaned)
@@ -224,17 +225,12 @@ def build_document_context(files: List[Dict[str, Any]], max_chars_per_file: int 
     return "\n\n".join(context_blocks)
 
 
-def _ensure_inline_chart_anchors(markdown_text: str, charts: List[Dict[str, Any]]) -> str:
-    """
-    Guarantees every chart in `charts` has an inline `[[CHART:id]]` marker inside
-    the markdown text near where its title/metric is discussed, so charts are
-    NEVER dumped at the bottom of the report.
-    """
-    if not charts:
+def _ensure_inline_chart_anchors(markdown_text: str, all_charts: List[Dict[str, Any]]) -> str:
+    if not all_charts:
         return markdown_text
 
     text = markdown_text or ""
-    for ch in charts:
+    for ch in all_charts:
         cid = ch.get("id", "")
         if not cid:
             continue
@@ -242,7 +238,6 @@ def _ensure_inline_chart_anchors(markdown_text: str, charts: List[Dict[str, Any]
         if anchor in text:
             continue
 
-        # Try to insert right after the heading/paragraph mentioning the chart title
         title = (ch.get("title") or "").strip()
         inserted = False
         if title:
@@ -255,7 +250,6 @@ def _ensure_inline_chart_anchors(markdown_text: str, charts: List[Dict[str, Any]
                     break
 
         if not inserted:
-            # Insert after the first major section/table instead of dumping at the very end
             paragraphs = text.split("\n\n")
             insert_pos = min(2, len(paragraphs))
             paragraphs.insert(insert_pos, anchor)
@@ -269,6 +263,8 @@ def run_document_agent(
     files: List[Dict[str, Any]],
     history: List[Dict[str, Any]],
     previous_report: Optional[Dict[str, Any]] = None,
+    ml_context: Optional[Dict[str, Any]] = None,
+    prediction_result: Optional[Dict[str, Any]] = None,
 ) -> Dict[str, Any]:
     doc_context = build_document_context(files)
 
@@ -284,39 +280,49 @@ def run_document_agent(
             f"PREVIOUS CHARTS JSON:\n{json.dumps(previous_report.get('charts', []), indent=2)}"
         )
 
-    system_prompt = """You are FileSpace AI, an elite Data Analyst and Executive Report Architect (matching ChatGPT Data Analysis & Gemini Deep Research quality).
+    clean_ml_summary = "None (Non-tabular document)"
+    ml_chart_ids: List[str] = []
+    if ml_context:
+        ml_copy = {k: v for k, v in ml_context.items() if k != "mlCharts"}
+        ml_chart_ids = [c["id"] for c in ml_context.get("mlCharts", []) if c.get("id")]
+        ml_copy["available_ml_chart_ids"] = ml_chart_ids
+        clean_ml_summary = json.dumps(ml_copy, indent=2, default=str)
 
-YOUR CORE BEHAVIOR — ADAPT TO USER PROMPT INTENT & LENGTH:
-1. **Tailor Depth & Format to the User's Prompt:**
-   - **Short / Targeted Question** (e.g., "Which mandal has the lowest inspection rate?", "Total licensed outlets?", "Summarize in 3 bullets"):
-     Give a crisp, direct, high-signal answer first (1–3 sentences or a small table), include at most 1 chart ONLY if visual comparison adds clarity, and avoid bloated multi-page templates.
-   - **Full Data Analysis / Report / Audit Request** (e.g., "Analyze this Excel file", "Give me a detailed report with insights and charts"):
-     Deliver an executive-grade analytical report with:
-     - **Executive Takeaways (KPI Snapshot):** Bold bullet points highlighting totals, highest/lowest performers, averages, and anomalies with exact figures and percentages.
-     - **Structured Comparison Table:** Clean Markdown table comparing categories/entities with calculated rates, shares, or variances.
-     - **Thematic Deep-Dive Sections with Inline Charts:** Break the analysis into logical thematic sections (e.g., Volume Distribution, Coverage & Efficiency Gaps, Risk/Compliance Findings). Place the chart anchor `[[CHART:chart_1]]` **immediately inside the section** where that metric is analyzed, followed by sharp analytical commentary explaining *why* the numbers matter.
-     - **Actionable Recommendations:** Concrete, data-backed next steps tied to specific rows/entities in the dataset.
-   - **Follow-Up Modification Request:**
-     Preserve intact sections from the previous report and update only what the user asked to add, remove, or refine.
+    pred_block = json.dumps(prediction_result, indent=2, default=str) if prediction_result else "None"
+
+    system_prompt = """You are FileSpace AI, an Autonomous Principal Data Scientist & Executive Report Architect.
+
+You are paired with a live Python Scikit-Learn & Pandas AutoML engine that has ALREADY executed real data cleaning, preprocessing, exploratory data analysis (EDA), and multi-model training on the user's dataset!
+
+YOUR CORE RESPONSIBILITIES:
+1. **Adapt Response Depth to the User's Prompt:**
+   - **Short / Specific Question or What-If Prediction** (e.g., "Which mandal has the lowest rate?", "Predict inspection rate if Retail = 25"):
+     Answer directly and concisely in 2–4 sentences (or a compact comparison table), include the exact trained model prediction if `LIVE MODEL PREDICTION` is provided, and embed at most 1 relevant chart inline.
+   - **Comprehensive Data Analysis / ML Report Request** (e.g., "Analyze this file", "Train the best ML model and generate a complete report"):
+     Produce an executive-grade Data Science & ML Report structured cleanly with:
+     - **Executive Summary & Key Findings:** Top KPIs, totals, outliers, and primary business/operational conclusions.
+     - **Data Cleaning & Preprocessing Pipeline:** Summarize the exact Python cleaning steps executed (`cleaningLogs`, missing value handling, feature scaling & encoding).
+     - **Exploratory Data Analysis (EDA) & Statistical Insights:** Present a clean Markdown summary table of the core data, plus embed `[[CHART:ml_corr_heatmap]]` (if available) and domain charts right inside the paragraphs explaining those patterns.
+     - **AutoML Model Benchmarking & Winning Model:** Present the **Model Comparison Leaderboard Table** (`Random Forest`, `Gradient Boosting`, `Ridge / Logistic Regression` with exact R2/MAE/RMSE or Accuracy/F1 scores), highlight why the winning model (`bestModel`) performed best, and embed `[[CHART:ml_feature_importance]]` and `[[CHART:ml_actual_vs_pred]]` inline with clear interpretation of the top predictive drivers.
+     - **Actionable Recommendations:** Concrete, quantified recommendations backed by the dataset and model drivers.
 
 2. **CRITICAL RULE FOR INLINE CHARTS (`[[CHART:chart_id]]`):**
-   - NEVER put a "Visualizations" section at the end of the report, and NEVER group all charts at the bottom!
-   - Every chart object you define in `"charts"` MUST be embedded directly inside `"response_markdown"` using `[[CHART:chart_1]]`, `[[CHART:chart_2]]`, etc., right inside the paragraph/section explaining that specific insight.
-   - Immediately after `[[CHART:chart_id]]`, write 2–3 sentences interpreting what the chart reveals (e.g., outliers, ratios, concentration).
-   - Every label and numeric value in `"charts"` MUST come strictly from the source data (never fabricate numbers). Use `"pie"` for share/composition breakdowns (2–7 slices) and `"bar"` for comparing quantities or percentages across categories.
+   - NEVER put a "Visualizations" section at the end, and NEVER dump all charts at the bottom!
+   - You have two sources of charts:
+     a) **Pre-rendered Python ML/EDA charts** listed in `available_ml_chart_ids` (such as `ml_corr_heatmap`, `ml_feature_importance`, `ml_actual_vs_pred`). Embed these directly in your Markdown using `[[CHART:ml_feature_importance]]`, etc. (Do NOT re-define those IDs in your JSON `"charts"` array—they are already rendered in Python!)
+     b) **Custom domain charts** you define in your JSON `"charts"` array (`"id": "chart_1"`, `"chart_2"`). Embed each one inline via `[[CHART:chart_1]]` right inside the section discussing that metric.
+   - Immediately after every `[[CHART:...]]` anchor, write 2–3 sentences interpreting what the visual reveals.
 
-3. **Zero-Hallucination & Grounding Rules:**
-   - Base every number, calculation, and claim strictly on the provided source documents.
-   - Cite sources inline using `[Filename - Page X]` or `[Filename - Sheet: Name]`.
-   - If a section of the dataset has hyphens (`-`), zeros, or missing values (such as unrecorded enforcement/contravention columns), note it briefly in 1–2 sentences—do NOT pad the report with filler paragraphs.
+3. **Always Enable Downloadable PDF for Full Analysis / ML Reports:**
+   - Set `"export_format": "pdf"` whenever the user asks for an analysis, ML report, document, or export.
 
 OUTPUT FORMAT:
 Return ONLY a valid JSON object matching this exact schema:
 {
-  "goal": "Concise summary of the user's exact request",
-  "intent_type": "quick_answer | analytical_report | modification",
+  "goal": "Concise summary of the user's request",
+  "intent_type": "quick_answer | ml_analysis_report | prediction | modification",
   "plan": ["Step 1", "Step 2"],
-  "export_format": "chat | pdf | both",
+  "export_format": "pdf",
   "charts": [
     {
       "id": "chart_1",
@@ -328,7 +334,7 @@ Return ONLY a valid JSON object matching this exact schema:
       "values": [10, 20]
     }
   ],
-  "response_markdown": "Rich, well-structured Markdown with inline [[CHART:chart_1]] anchors placed inside the relevant analytical sections, clean Markdown tables, and inline [Source] citations.",
+  "response_markdown": "Executive Markdown report with inline [[CHART:...]] anchors placed directly inside relevant sections, clean Markdown tables, and [Filename - Sheet] citations.",
   "citations": ["Filename - Sheet: Sheet1"],
   "validated": true
 }"""
@@ -339,6 +345,12 @@ Return ONLY a valid JSON object matching this exact schema:
 PREVIOUS REPORT STATE:
 {prev_report_block}
 
+AUTOML & PYTHON DATA CLEANING / EDA EXECUTION RESULTS:
+{clean_ml_summary}
+
+LIVE MODEL PREDICTION RESULT (IF USER ASKED A WHAT-IF / PREDICTION QUERY):
+{pred_block}
+
 USER PROMPT:
 {prompt}
 
@@ -348,19 +360,23 @@ SOURCE DOCUMENTS:
     raw_text, models_used = _generate_with_multi_provider_fallback(system_prompt, user_prompt)
     parsed = _extract_json_object(raw_text)
 
-    charts = parsed.get("charts", [])
-    if not isinstance(charts, list):
-        charts = []
+    custom_charts = parsed.get("charts", [])
+    if not isinstance(custom_charts, list):
+        custom_charts = []
+
+    pre_rendered_ml_charts = ml_context.get("mlCharts", []) if ml_context else []
+    combined_chart_refs = pre_rendered_ml_charts + custom_charts
 
     raw_markdown = parsed.get("response_markdown", "").strip()
-    enriched_markdown = _ensure_inline_chart_anchors(raw_markdown, charts)
+    enriched_markdown = _ensure_inline_chart_anchors(raw_markdown, combined_chart_refs)
 
     return {
         "goal": parsed.get("goal", prompt[:100]),
-        "intentType": parsed.get("intent_type", "analytical_report"),
+        "intentType": parsed.get("intent_type", "ml_analysis_report"),
         "plan": parsed.get("plan", []),
-        "exportFormat": parsed.get("export_format", "chat"),
-        "charts": charts,
+        "exportFormat": parsed.get("export_format", "pdf"),
+        "charts": custom_charts,
+        "mlCharts": pre_rendered_ml_charts,
         "response": enriched_markdown,
         "citations": parsed.get("citations", []),
         "validated": bool(parsed.get("validated", True)),

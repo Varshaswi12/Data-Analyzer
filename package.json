@@ -4,10 +4,10 @@
   "version": "0.1.0",
   "type": "module",
   "scripts": {
-    "dev": "concurrently --kill-others-on-fail -n \"SERVER,CLIENT\" -c \"cyan,magenta\" \"python -m uvicorn server.main:app --port 5000 --reload\" \"vite\"",
+    "dev": "concurrently --kill-others-on-fail -n \"SERVER,CLIENT\" -c \"cyan,magenta\" \"python -m uvicorn server.main:app --host 0.0.0.0 --port 5000 --reload --reload-dir server\" \"vite\"",
     "dev:frontend": "vite",
-    "dev:server": "python -m uvicorn server.main:app --port 5000 --reload",
-    "server": "python -m uvicorn server.main:app --port 5000",
+    "dev:server": "python -m uvicorn server.main:app --host 0.0.0.0 --port 5000 --reload --reload-dir server",
+    "server": "python -m uvicorn server.main:app --host 0.0.0.0 --port 5000",
     "build": "vite build",
     "preview": "vite preview"
   },

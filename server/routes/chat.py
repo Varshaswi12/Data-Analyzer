@@ -1,4 +1,5 @@
 import os
+import re
 import json
 import time
 import asyncio
@@ -11,6 +12,11 @@ from ..models import ChatRequest
 from ..services.agent import run_document_agent
 from ..services.extractor import extract_document
 from ..services.report_generator import generate_chart_images, build_pdf_report
+from ..services.ml_engine import (
+    run_autonomous_ml_pipeline,
+    predict_with_saved_model,
+    TABULAR_EXTS,
+)
 
 router = APIRouter(prefix="/api/chat", tags=["chat"])
 
@@ -106,6 +112,21 @@ def _load_and_heal_files(db, file_ids):
     return files
 
 
+def _extract_feature_overrides_from_prompt(prompt: str, feature_cols: list) -> dict:
+    """Extracts 'Feature = Value' or 'Feature: Value' pairs from user what-if queries."""
+    overrides = {}
+    for col in feature_cols:
+        pattern = re.compile(rf"{re.escape(col)}\s*(?:=|:|is|of)\s*([0-9]+(?:\.[0-9]+)?|[a-zA-Z0-9_-]+)", re.IGNORECASE)
+        match = pattern.search(prompt)
+        if match:
+            raw_val = match.group(1)
+            try:
+                overrides[col] = float(raw_val)
+            except ValueError:
+                overrides[col] = raw_val
+    return overrides
+
+
 @router.post("/stream")
 async def stream_chat_with_agent(req: ChatRequest):
     prompt = req.prompt.strip()
@@ -154,6 +175,7 @@ async def stream_chat_with_agent(req: ChatRequest):
                 res = db.conversations.insert_one(conv_doc)
                 conv_doc["_id"] = res.inserted_id
 
+            conv_id_str = str(conv_doc["_id"])
             files = await asyncio.to_thread(_load_and_heal_files, db, req.fileIds)
 
             previous_report = None
@@ -180,11 +202,76 @@ async def stream_chat_with_agent(req: ChatRequest):
                 "elapsed": round(time.perf_counter() - workflow_start, 2),
             })
 
-            # --- STEP 2: AI Agent Analysis & Synthesis ---
+            # --- STEP 2: Data Cleaning, EDA & AutoML Training / Inference ---
+            ml_context = None
+            prediction_result = None
+            has_tabular = any(
+                (f.get("extension") or f.get("originalName", "").split(".")[-1]).lower() in TABULAR_EXTS
+                for f in files
+            )
+            existing_model = db.ml_models.find_one({"conversationId": conv_id_str}, sort=[("createdAt", -1)])
+            is_prediction_query = bool(
+                existing_model
+                and re.search(r"\b(predict|forecast|estimate|what if|if\s+\w+\s*=|expected)\b", prompt.lower())
+            )
+
+            if has_tabular or is_prediction_query:
+                t_ml = time.perf_counter()
+                current_step = {
+                    "stepId": "automl",
+                    "label": (
+                        "Running live inference with trained ML model"
+                        if is_prediction_query
+                        else "Cleaning data, running EDA & training AutoML models"
+                    ),
+                    "start": t_ml,
+                }
+                yield sse_event({
+                    "type": "step_start",
+                    "stepId": current_step["stepId"],
+                    "label": current_step["label"],
+                    "elapsed": round(time.perf_counter() - workflow_start, 2),
+                })
+
+                if is_prediction_query and existing_model:
+                    overrides = _extract_feature_overrides_from_prompt(
+                        prompt, existing_model.get("featureColumns", [])
+                    )
+                    prediction_result = await asyncio.to_thread(
+                        predict_with_saved_model, db, conv_id_str, overrides
+                    )
+                    ml_label = f"Executed prediction using {existing_model.get('bestModel', 'trained model')}"
+                else:
+                    ml_context = await asyncio.to_thread(
+                        run_autonomous_ml_pipeline, files, prompt, db, conv_id_str
+                    )
+                    if ml_context and ml_context.get("modelTrained"):
+                        ml_label = (
+                            f"Cleaned data, completed EDA & trained {ml_context['bestModel']} "
+                            f"(target: {ml_context['targetColumn']})"
+                        )
+                    else:
+                        ml_label = "Completed data cleaning & exploratory data analysis (EDA)"
+
+                ml_dur = round(time.perf_counter() - t_ml, 2)
+                ml_step_info = {
+                    "stepId": "automl",
+                    "label": ml_label,
+                    "duration": ml_dur,
+                    "status": "done",
+                }
+                completed_steps.append(ml_step_info)
+                yield sse_event({
+                    "type": "step_done",
+                    **ml_step_info,
+                    "elapsed": round(time.perf_counter() - workflow_start, 2),
+                })
+
+            # --- STEP 3: AI Agent Synthesis & Insight Generation ---
             t1 = time.perf_counter()
             current_step = {
                 "stepId": "agent",
-                "label": "Analyzing content, planning & generating structured report",
+                "label": "Synthesizing insights, model benchmarks & executive report",
                 "start": t1,
             }
             yield sse_event({
@@ -200,13 +287,15 @@ async def stream_chat_with_agent(req: ChatRequest):
                 files=files,
                 history=conv_doc.get("messages", []),
                 previous_report=previous_report,
+                ml_context=ml_context,
+                prediction_result=prediction_result,
             )
 
             step2_dur = round(time.perf_counter() - t1, 2)
             models_tag = ", ".join(agent_output.get("modelsUsed", [])) or "LLM"
             step2_info = {
                 "stepId": "agent",
-                "label": f"Generated analysis & validated citations ({models_tag})",
+                "label": f"Synthesized analytical report & citations ({models_tag})",
                 "duration": step2_dur,
                 "status": "done",
             }
@@ -217,14 +306,16 @@ async def stream_chat_with_agent(req: ChatRequest):
                 "elapsed": round(time.perf_counter() - workflow_start, 2),
             })
 
-            # --- STEP 3: Chart Rendering ---
+            # --- STEP 4: Chart Rendering (ML Charts + Custom Domain Charts) ---
             raw_charts = agent_output.get("charts", [])
-            enriched_charts = []
+            pre_rendered_ml_charts = agent_output.get("mlCharts", [])
+            enriched_custom_charts = []
+
             if raw_charts:
                 t2 = time.perf_counter()
                 current_step = {
                     "stepId": "charts",
-                    "label": f"Rendering {len(raw_charts)} pie/bar chart(s)",
+                    "label": f"Rendering {len(raw_charts)} domain visualization(s)",
                     "start": t2,
                 }
                 yield sse_event({
@@ -234,11 +325,11 @@ async def stream_chat_with_agent(req: ChatRequest):
                     "elapsed": round(time.perf_counter() - workflow_start, 2),
                 })
 
-                enriched_charts = await asyncio.to_thread(generate_chart_images, raw_charts)
+                enriched_custom_charts = await asyncio.to_thread(generate_chart_images, raw_charts)
                 step3_dur = round(time.perf_counter() - t2, 2)
                 step3_info = {
                     "stepId": "charts",
-                    "label": f"Rendered {len(enriched_charts)} visual chart(s)",
+                    "label": f"Rendered {len(enriched_custom_charts)} inline chart(s)",
                     "duration": step3_dur,
                     "status": "done",
                 }
@@ -249,22 +340,24 @@ async def stream_chat_with_agent(req: ChatRequest):
                     "elapsed": round(time.perf_counter() - workflow_start, 2),
                 })
 
+            all_enriched_charts = pre_rendered_ml_charts + enriched_custom_charts
             public_charts = [
                 {k: v for k, v in ch.items() if k != "_pngBytes"}
-                for ch in enriched_charts
+                for ch in all_enriched_charts
             ]
 
-            # --- STEP 4: PDF Report Generation & MongoDB Save ---
+            # --- STEP 5: PDF Report Generation & MongoDB Save ---
             generated_pdf = None
             wants_pdf = (
                 agent_output.get("exportFormat") in ("pdf", "both")
                 or "pdf" in prompt.lower()
+                or bool(ml_context and ml_context.get("modelTrained"))
             )
             if wants_pdf:
                 t3 = time.perf_counter()
                 current_step = {
                     "stepId": "pdf",
-                    "label": "Compiling downloadable PDF report with charts",
+                    "label": "Compiling downloadable executive PDF report",
                     "start": t3,
                 }
                 yield sse_event({
@@ -276,9 +369,9 @@ async def stream_chat_with_agent(req: ChatRequest):
 
                 generated_pdf = await asyncio.to_thread(
                     build_pdf_report,
-                    title=agent_output.get("goal") or "Document Analysis Report",
+                    title=agent_output.get("goal") or "Data Analysis & ML Report",
                     markdown_text=agent_output["response"],
-                    enriched_charts=enriched_charts,
+                    enriched_charts=all_enriched_charts,
                     citations=agent_output.get("citations", []),
                     db=db,
                 )
@@ -406,6 +499,7 @@ async def chat_with_agent(req: ChatRequest):
         res = db.conversations.insert_one(conv_doc)
         conv_doc["_id"] = res.inserted_id
 
+    conv_id_str = str(conv_doc["_id"])
     files = _load_and_heal_files(db, req.fileIds)
 
     previous_report = None
@@ -418,36 +512,36 @@ async def chat_with_agent(req: ChatRequest):
             }
             break
 
+    ml_context = run_autonomous_ml_pipeline(files, prompt, db, conv_id_str)
+
     try:
         agent_output = run_document_agent(
             prompt=prompt,
             files=files,
             history=conv_doc.get("messages", []),
             previous_report=previous_report,
+            ml_context=ml_context,
         )
     except Exception as e:
         raise HTTPException(status_code=500, detail=f"Failed to run AI agent: {str(e)}")
 
     raw_charts = agent_output.get("charts", [])
-    enriched_charts = generate_chart_images(raw_charts)
+    pre_rendered_ml_charts = agent_output.get("mlCharts", [])
+    enriched_custom_charts = generate_chart_images(raw_charts)
+    all_enriched_charts = pre_rendered_ml_charts + enriched_custom_charts
+
     public_charts = [
         {k: v for k, v in ch.items() if k != "_pngBytes"}
-        for ch in enriched_charts
+        for ch in all_enriched_charts
     ]
 
-    generated_pdf = None
-    wants_pdf = (
-        agent_output.get("exportFormat") in ("pdf", "both")
-        or "pdf" in prompt.lower()
+    generated_pdf = build_pdf_report(
+        title=agent_output.get("goal") or "Data Analysis & ML Report",
+        markdown_text=agent_output["response"],
+        enriched_charts=all_enriched_charts,
+        citations=agent_output.get("citations", []),
+        db=db,
     )
-    if wants_pdf:
-        generated_pdf = build_pdf_report(
-            title=agent_output.get("goal") or "Document Analysis Report",
-            markdown_text=agent_output["response"],
-            enriched_charts=enriched_charts,
-            citations=agent_output.get("citations", []),
-            db=db,
-        )
 
     total_seconds = round(time.perf_counter() - workflow_start, 2)
     now = datetime.utcnow()
@@ -466,7 +560,7 @@ async def chat_with_agent(req: ChatRequest):
             "goal": agent_output["goal"],
             "plan": agent_output["plan"],
             "citations": agent_output["citations"],
-            "exportFormat": "pdf" if generated_pdf else agent_output["exportFormat"],
+            "exportFormat": "pdf",
             "validated": agent_output["validated"],
             "modelsUsed": agent_output.get("modelsUsed", []),
             "rawCharts": raw_charts,
