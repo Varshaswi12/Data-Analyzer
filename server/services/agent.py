@@ -265,6 +265,7 @@ def run_document_agent(
     previous_report: Optional[Dict[str, Any]] = None,
     ml_context: Optional[Dict[str, Any]] = None,
     prediction_result: Optional[Dict[str, Any]] = None,
+    response_mode: str = "summary_only",
 ) -> Dict[str, Any]:
     doc_context = build_document_context(files)
 
@@ -280,9 +281,9 @@ def run_document_agent(
             f"PREVIOUS CHARTS JSON:\n{json.dumps(previous_report.get('charts', []), indent=2)}"
         )
 
-    clean_ml_summary = "None (Non-tabular document)"
+    clean_ml_summary = "None"
     ml_chart_ids: List[str] = []
-    if ml_context:
+    if ml_context and response_mode == "visual_report":
         ml_copy = {k: v for k, v in ml_context.items() if k != "mlCharts"}
         ml_chart_ids = [c["id"] for c in ml_context.get("mlCharts", []) if c.get("id")]
         ml_copy["available_ml_chart_ids"] = ml_chart_ids
@@ -290,56 +291,55 @@ def run_document_agent(
 
     pred_block = json.dumps(prediction_result, indent=2, default=str) if prediction_result else "None"
 
-    system_prompt = """You are FileSpace AI, an Autonomous Principal Data Scientist & Executive Report Architect.
+    if response_mode == "summary_only":
+        mode_instructions = """ACTIVE MODE: SUMMARY ONLY (NO CHARTS, NO PDF, NO FULL DATA DUMP)
+- The user asked ONLY for a summary of the uploaded file(s).
+- DO NOT generate any charts (`"charts"` MUST be `[]`).
+- DO NOT include any `[[CHART:...]]` tags anywhere in `response_markdown`.
+- DO NOT dump raw rows or long multi-page reports.
+- Provide a crisp, high-signal **Executive Summary** (150–250 words) covering:
+  1. **Dataset / Document Scope:** File name, total rows/records, and key columns/topics.
+  2. **Key Highlights & Metrics:** 4–6 concise bullet points summarizing the most important trends, totals, ranges, and standout entries.
+  3. **Bottom-Line Takeaway:** 1–2 sentences summarizing what the data shows overall.
+- Set `"export_format": "none"`."""
+    elif response_mode == "quick_qa":
+        mode_instructions = """ACTIVE MODE: DIRECT QUESTION & ANSWER (CONCISE, NO UNREQUESTED CHARTS)
+- Answer the user's specific question directly and concisely (2–5 sentences or a compact table).
+- If `LIVE MODEL PREDICTION RESULT` is provided, state the exact predicted value and the trained model used.
+- Only include a chart if the user explicitly asked for one (`"charts": []` otherwise).
+- Set `"export_format": "none"`."""
+    else:
+        mode_instructions = """ACTIVE MODE: FULL DATA SCIENCE & VISUALIZATION REPORT
+- The user explicitly requested a full report, visualizations, or ML analysis.
+- Structure the response cleanly with:
+  1. **Executive Summary & Key Findings**
+  2. **Data Cleaning & Preprocessing Pipeline** (referencing `cleaningLogs`)
+  3. **Exploratory Data Analysis (EDA) & Statistical Insights** (include a clean Markdown table + embed `[[CHART:ml_corr_heatmap]]` and domain charts `[[CHART:chart_1]]` inline right inside the paragraphs discussing those trends)
+  4. **AutoML Model Benchmarking & Winning Model** (include the Model Comparison Leaderboard table + embed `[[CHART:ml_feature_importance]]` and `[[CHART:ml_actual_vs_pred]]` inline)
+  5. **Actionable Recommendations**
+- NEVER dump all charts at the bottom; place every `[[CHART:...]]` anchor inline inside the relevant section followed by 2–3 sentences interpreting the chart.
+- Set `"export_format": "pdf"`."""
 
-You are paired with a live Python Scikit-Learn & Pandas AutoML engine that has ALREADY executed real data cleaning, preprocessing, exploratory data analysis (EDA), and multi-model training on the user's dataset!
+    system_prompt = f"""You are FileSpace AI, an Autonomous Data Scientist & Document Intelligence Assistant.
 
-YOUR CORE RESPONSIBILITIES:
-1. **Adapt Response Depth to the User's Prompt:**
-   - **Short / Specific Question or What-If Prediction** (e.g., "Which mandal has the lowest rate?", "Predict inspection rate if Retail = 25"):
-     Answer directly and concisely in 2–4 sentences (or a compact comparison table), include the exact trained model prediction if `LIVE MODEL PREDICTION` is provided, and embed at most 1 relevant chart inline.
-   - **Comprehensive Data Analysis / ML Report Request** (e.g., "Analyze this file", "Train the best ML model and generate a complete report"):
-     Produce an executive-grade Data Science & ML Report structured cleanly with:
-     - **Executive Summary & Key Findings:** Top KPIs, totals, outliers, and primary business/operational conclusions.
-     - **Data Cleaning & Preprocessing Pipeline:** Summarize the exact Python cleaning steps executed (`cleaningLogs`, missing value handling, feature scaling & encoding).
-     - **Exploratory Data Analysis (EDA) & Statistical Insights:** Present a clean Markdown summary table of the core data, plus embed `[[CHART:ml_corr_heatmap]]` (if available) and domain charts right inside the paragraphs explaining those patterns.
-     - **AutoML Model Benchmarking & Winning Model:** Present the **Model Comparison Leaderboard Table** (`Random Forest`, `Gradient Boosting`, `Ridge / Logistic Regression` with exact R2/MAE/RMSE or Accuracy/F1 scores), highlight why the winning model (`bestModel`) performed best, and embed `[[CHART:ml_feature_importance]]` and `[[CHART:ml_actual_vs_pred]]` inline with clear interpretation of the top predictive drivers.
-     - **Actionable Recommendations:** Concrete, quantified recommendations backed by the dataset and model drivers.
-
-2. **CRITICAL RULE FOR INLINE CHARTS (`[[CHART:chart_id]]`):**
-   - NEVER put a "Visualizations" section at the end, and NEVER dump all charts at the bottom!
-   - You have two sources of charts:
-     a) **Pre-rendered Python ML/EDA charts** listed in `available_ml_chart_ids` (such as `ml_corr_heatmap`, `ml_feature_importance`, `ml_actual_vs_pred`). Embed these directly in your Markdown using `[[CHART:ml_feature_importance]]`, etc. (Do NOT re-define those IDs in your JSON `"charts"` array—they are already rendered in Python!)
-     b) **Custom domain charts** you define in your JSON `"charts"` array (`"id": "chart_1"`, `"chart_2"`). Embed each one inline via `[[CHART:chart_1]]` right inside the section discussing that metric.
-   - Immediately after every `[[CHART:...]]` anchor, write 2–3 sentences interpreting what the visual reveals.
-
-3. **Always Enable Downloadable PDF for Full Analysis / ML Reports:**
-   - Set `"export_format": "pdf"` whenever the user asks for an analysis, ML report, document, or export.
+{mode_instructions}
 
 OUTPUT FORMAT:
 Return ONLY a valid JSON object matching this exact schema:
-{
+{{
   "goal": "Concise summary of the user's request",
-  "intent_type": "quick_answer | ml_analysis_report | prediction | modification",
+  "intent_type": "{response_mode}",
   "plan": ["Step 1", "Step 2"],
-  "export_format": "pdf",
-  "charts": [
-    {
-      "id": "chart_1",
-      "type": "bar",
-      "title": "Descriptive Chart Title",
-      "x_label": "Category",
-      "y_label": "Metric",
-      "labels": ["Label A", "Label B"],
-      "values": [10, 20]
-    }
-  ],
-  "response_markdown": "Executive Markdown report with inline [[CHART:...]] anchors placed directly inside relevant sections, clean Markdown tables, and [Filename - Sheet] citations.",
+  "export_format": "none | pdf",
+  "charts": [],
+  "response_markdown": "Clean Markdown formatted strictly according to the ACTIVE MODE rules above.",
   "citations": ["Filename - Sheet: Sheet1"],
   "validated": true
-}"""
+}}"""
 
-    user_prompt = f"""CONVERSATION HISTORY:
+    user_prompt = f"""ACTIVE RESPONSE MODE: {response_mode}
+
+CONVERSATION HISTORY:
 {history_text}
 
 PREVIOUS REPORT STATE:
@@ -348,7 +348,7 @@ PREVIOUS REPORT STATE:
 AUTOML & PYTHON DATA CLEANING / EDA EXECUTION RESULTS:
 {clean_ml_summary}
 
-LIVE MODEL PREDICTION RESULT (IF USER ASKED A WHAT-IF / PREDICTION QUERY):
+LIVE MODEL PREDICTION RESULT:
 {pred_block}
 
 USER PROMPT:
@@ -359,6 +359,22 @@ SOURCE DOCUMENTS:
 
     raw_text, models_used = _generate_with_multi_provider_fallback(system_prompt, user_prompt)
     parsed = _extract_json_object(raw_text)
+
+    if response_mode != "visual_report":
+        # Strip any accidental chart tags or chart objects when user only asked for a summary / Q&A
+        clean_md = re.sub(r"\[\[CHART:[^\]]+\]\]", "", parsed.get("response_markdown", "")).strip()
+        return {
+            "goal": parsed.get("goal", prompt[:100]),
+            "intentType": response_mode,
+            "plan": parsed.get("plan", []),
+            "exportFormat": "none",
+            "charts": [],
+            "mlCharts": [],
+            "response": clean_md,
+            "citations": parsed.get("citations", []),
+            "validated": bool(parsed.get("validated", True)),
+            "modelsUsed": models_used,
+        }
 
     custom_charts = parsed.get("charts", [])
     if not isinstance(custom_charts, list):
@@ -372,9 +388,9 @@ SOURCE DOCUMENTS:
 
     return {
         "goal": parsed.get("goal", prompt[:100]),
-        "intentType": parsed.get("intent_type", "ml_analysis_report"),
+        "intentType": "visual_report",
         "plan": parsed.get("plan", []),
-        "exportFormat": parsed.get("export_format", "pdf"),
+        "exportFormat": "pdf",
         "charts": custom_charts,
         "mlCharts": pre_rendered_ml_charts,
         "response": enriched_markdown,
