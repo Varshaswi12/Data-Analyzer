@@ -519,7 +519,7 @@ export default function App() {
 
   const fetchFiles = async () => {
     try {
-      const res = await fetch('/api/files');
+      const res = await fetch('/api/files/');
       if (res.ok) {
         const data = await res.json();
         if (data.success && Array.isArray(data.files)) {
@@ -533,7 +533,7 @@ export default function App() {
 
   const fetchConversations = async () => {
     try {
-      const res = await fetch('/api/chat');
+      const res = await fetch('/api/chat/');
       if (res.ok) {
         const data = await res.json();
         if (data.success && Array.isArray(data.conversations)) {
@@ -629,9 +629,15 @@ export default function App() {
       let newlyUploadedIds = [];
       const filesToUpload = [...stagedFiles];
 
+      const initialAttachments = filesToUpload.map((f) => ({
+        originalName: f.name,
+        extension: getFileExtension(f.name)
+      }));
+
       const userMsg = {
         role: 'user',
         content: trimmedPrompt,
+        attachments: initialAttachments,
         attachedNames: filesToUpload.map((f) => f.name)
       };
       setMessages((prev) => [...prev, userMsg]);
@@ -851,6 +857,29 @@ export default function App() {
     if (e.key === 'Enter' && !e.shiftKey) {
       e.preventDefault();
       handleSubmitWorkflow();
+    }
+  };
+
+  const handlePasteFiles = (e) => {
+    const clipboard = e.clipboardData;
+    if (!clipboard) return;
+
+    const pastedFiles = [];
+
+    if (clipboard.files && clipboard.files.length > 0) {
+      pastedFiles.push(...Array.from(clipboard.files));
+    } else if (clipboard.items && clipboard.items.length > 0) {
+      Array.from(clipboard.items).forEach((item) => {
+        if (item.kind === 'file') {
+          const file = item.getAsFile();
+          if (file) pastedFiles.push(file);
+        }
+      });
+    }
+
+    if (pastedFiles.length > 0) {
+      e.preventDefault();
+      handleStageFiles(pastedFiles);
     }
   };
 
@@ -1117,7 +1146,7 @@ export default function App() {
               </h2>
               <p className="text-[13px] text-[#788397] mt-1.5">
                 {activeTab === 'chat'
-                  ? 'Describe what you want to generate, attach files if needed, and press Enter.'
+                  ? 'Describe what you want to generate, attach or paste files if needed, and press Enter.'
                   : `Manage and download all ${uploadedFiles.length} file(s) saved in MongoDB.`}
               </p>
             </div>
@@ -1196,82 +1225,115 @@ export default function App() {
               {/* Conversation Messages Feed */}
               {(messages.length > 0 || isSubmitting) && (
                 <div className="space-y-4 mb-4 max-h-[56vh] overflow-y-auto pr-1">
-                  {messages.map((msg, index) => (
-                    <div
-                      key={index}
-                      className={`rounded-2xl p-4 md:p-6 ${
-                        msg.role === 'user'
-                          ? 'bg-[#172033] text-white ml-auto max-w-2xl shadow-sm'
-                          : 'bg-white border border-[#dce4ef] text-[#172033] mr-auto max-w-4xl shadow-[0_8px_24px_rgba(23,32,51,0.05)]'
-                      }`}
-                    >
-                      <div className="text-[10px] font-semibold uppercase tracking-wider opacity-60 mb-1.5">
-                        {msg.role === 'user' ? 'You' : 'FileSpace Agent'}
-                      </div>
+                  {messages.map((msg, index) => {
+                    const userAttachments =
+                      msg.attachments?.length > 0
+                        ? msg.attachments
+                        : (msg.attachedNames || []).map((name) => ({
+                            originalName: name,
+                            extension: getFileExtension(name)
+                          }));
 
-                      {/* ChatGPT-style Single-Line Collapsible Execution Dropdown */}
-                      {msg.role === 'assistant' && msg.workflowMeta?.executionSteps?.length > 0 && (
-                        <ExecutionDropdown
-                          steps={msg.workflowMeta.executionSteps}
-                          totalSeconds={msg.workflowMeta.totalSeconds}
-                          hasError={Boolean(msg.workflowMeta.failed)}
-                        />
-                      )}
-
-                      {msg.role === 'user' ? (
-                        <div className="text-[14px] leading-relaxed whitespace-pre-wrap">
-                          {msg.content}
+                    return (
+                      <div
+                        key={index}
+                        className={`rounded-2xl p-4 md:p-6 ${
+                          msg.role === 'user'
+                            ? 'bg-[#172033] text-white ml-auto max-w-2xl shadow-sm'
+                            : 'bg-white border border-[#dce4ef] text-[#172033] mr-auto max-w-4xl shadow-[0_8px_24px_rgba(23,32,51,0.05)]'
+                        }`}
+                      >
+                        <div className="text-[10px] font-semibold uppercase tracking-wider opacity-60 mb-1.5">
+                          {msg.role === 'user' ? 'You' : 'FileSpace Agent'}
                         </div>
-                      ) : (
-                        <RichReportRenderer
-                          content={msg.content}
-                          charts={msg.workflowMeta?.charts || []}
-                        />
-                      )}
 
-                      {/* Downloadable PDF Report Card */}
-                      {msg.workflowMeta?.generatedPdf?.downloadUrl && (
-                        <div className="mt-4 flex items-center justify-between gap-3 rounded-xl border border-[#c7daf5] bg-[#eef5ff] px-3.5 py-2.5">
-                          <div className="flex items-center gap-2.5 truncate">
-                            <span className="w-8 h-8 shrink-0 flex items-center justify-center rounded-lg bg-[#172033] text-white text-[9px] font-bold">
-                              PDF
-                            </span>
-                            <div className="truncate">
-                              <p className="text-[12px] font-semibold text-[#172033] truncate">
-                                {msg.workflowMeta.generatedPdf.fileName}
-                              </p>
-                              <p className="text-[10px] text-[#526783]">
-                                Complete report with inline charts · Ready to download
-                              </p>
+                        {/* ChatGPT-style Single-Line Collapsible Execution Dropdown */}
+                        {msg.role === 'assistant' && msg.workflowMeta?.executionSteps?.length > 0 && (
+                          <ExecutionDropdown
+                            steps={msg.workflowMeta.executionSteps}
+                            totalSeconds={msg.workflowMeta.totalSeconds}
+                            hasError={Boolean(msg.workflowMeta.failed)}
+                          />
+                        )}
+
+                        {msg.role === 'user' ? (
+                          <div>
+                            {userAttachments.length > 0 && (
+                              <div className="flex flex-wrap gap-2 mb-2.5">
+                                {userAttachments.map((file, fIdx) => (
+                                  <div
+                                    key={file.id || `${file.originalName}-${fIdx}`}
+                                    className="inline-flex items-center gap-2 rounded-xl bg-white/10 border border-white/15 px-3 py-1.5 text-[12px] text-white"
+                                  >
+                                    <FileText className="w-3.5 h-3.5 text-[#8ab4f8] shrink-0" />
+                                    <span className="font-medium truncate max-w-[220px]">
+                                      {file.originalName}
+                                    </span>
+                                    {file.extension && (
+                                      <span className="text-[9.5px] font-bold uppercase px-1.5 py-0.5 rounded bg-white/15 text-slate-200">
+                                        {file.extension}
+                                      </span>
+                                    )}
+                                  </div>
+                                ))}
+                              </div>
+                            )}
+
+                            <div className="text-[14px] leading-relaxed whitespace-pre-wrap">
+                              {msg.content}
                             </div>
                           </div>
-                          <a
-                            href={msg.workflowMeta.generatedPdf.downloadUrl}
-                            download={msg.workflowMeta.generatedPdf.fileName}
-                            target="_blank"
-                            rel="noreferrer"
-                            className="inline-flex items-center gap-1.5 shrink-0 rounded-lg bg-[#172033] hover:bg-[#26324a] px-3 py-1.5 text-[11px] font-semibold text-white transition-colors shadow-xs"
-                          >
-                            <Download className="w-3.5 h-3.5" />
-                            <span>Download PDF</span>
-                          </a>
-                        </div>
-                      )}
+                        ) : (
+                          <RichReportRenderer
+                            content={msg.content}
+                            charts={msg.workflowMeta?.charts || []}
+                          />
+                        )}
 
-                      {msg.workflowMeta?.citations?.length > 0 && (
-                        <div className="mt-4 pt-3 border-t border-slate-100 flex flex-wrap gap-1.5">
-                          {msg.workflowMeta.citations.map((cite, cIdx) => (
-                            <span
-                              key={cIdx}
-                              className="text-[10px] font-medium bg-[#eef4fc] text-[#42628b] px-2 py-0.5 rounded-md"
+                        {/* Downloadable PDF Report Card */}
+                        {msg.workflowMeta?.generatedPdf?.downloadUrl && (
+                          <div className="mt-4 flex items-center justify-between gap-3 rounded-xl border border-[#c7daf5] bg-[#eef5ff] px-3.5 py-2.5">
+                            <div className="flex items-center gap-2.5 truncate">
+                              <span className="w-8 h-8 shrink-0 flex items-center justify-center rounded-lg bg-[#172033] text-white text-[9px] font-bold">
+                                PDF
+                              </span>
+                              <div className="truncate">
+                                <p className="text-[12px] font-semibold text-[#172033] truncate">
+                                  {msg.workflowMeta.generatedPdf.fileName}
+                                </p>
+                                <p className="text-[10px] text-[#526783]">
+                                  Complete report with inline charts · Ready to download
+                                </p>
+                              </div>
+                            </div>
+                            <a
+                              href={msg.workflowMeta.generatedPdf.downloadUrl}
+                              download={msg.workflowMeta.generatedPdf.fileName}
+                              target="_blank"
+                              rel="noreferrer"
+                              className="inline-flex items-center gap-1.5 shrink-0 rounded-lg bg-[#172033] hover:bg-[#26324a] px-3 py-1.5 text-[11px] font-semibold text-white transition-colors shadow-xs"
                             >
-                              {cite}
-                            </span>
-                          ))}
-                        </div>
-                      )}
-                    </div>
-                  ))}
+                              <Download className="w-3.5 h-3.5" />
+                              <span>Download PDF</span>
+                            </a>
+                          </div>
+                        )}
+
+                        {msg.workflowMeta?.citations?.length > 0 && (
+                          <div className="mt-4 pt-3 border-t border-slate-100 flex flex-wrap gap-1.5">
+                            {msg.workflowMeta.citations.map((cite, cIdx) => (
+                              <span
+                                key={cIdx}
+                                className="text-[10px] font-medium bg-[#eef4fc] text-[#42628b] px-2 py-0.5 rounded-md"
+                              >
+                                {cite}
+                              </span>
+                            ))}
+                          </div>
+                        )}
+                      </div>
+                    );
+                  })}
 
                   {/* Live ChatGPT-Style Single-Step Thinking Bubble */}
                   {isSubmitting && (
@@ -1298,7 +1360,10 @@ export default function App() {
               )}
 
               {/* Clean Prompt Input Box */}
-              <section className="mb-6 rounded-[22px] border border-[#dce4ef] bg-white p-4 md:p-5 shadow-[0_16px_40px_rgba(23,32,51,0.07)]">
+              <section
+                onPaste={handlePasteFiles}
+                className="mb-6 rounded-[22px] border border-[#dce4ef] bg-white p-4 md:p-5 shadow-[0_16px_40px_rgba(23,32,51,0.07)]"
+              >
                 <div className="flex items-center justify-between mb-2">
                   <label
                     htmlFor="task-prompt"
@@ -1339,7 +1404,8 @@ export default function App() {
                   value={promptText}
                   onChange={(event) => setPromptText(event.target.value)}
                   onKeyDown={handlePromptKeyDown}
-                  placeholder="Required: Describe what you want to generate or analyze from your files..."
+                  onPaste={handlePasteFiles}
+                  placeholder="Required: Describe what you want to generate or analyze from your files (or paste files with Ctrl+V)..."
                   rows={3}
                   className="w-full resize-none bg-transparent px-0 py-1 text-[14px] leading-6 text-[#172033] placeholder:text-[#a0a9b7] focus:outline-none"
                 />

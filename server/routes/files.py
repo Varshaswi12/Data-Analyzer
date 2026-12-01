@@ -1,11 +1,15 @@
 import os
 import math
+import time
+import random
+import asyncio
 from datetime import datetime
 from bson import ObjectId, Binary
 from fastapi import APIRouter, UploadFile, File, HTTPException
 from fastapi.responses import Response, FileResponse
 from ..db import get_db
 from ..services.extractor import extract_document
+from ..services.rag import index_document_chunks
 
 router = APIRouter(prefix="/api/files", tags=["files"])
 
@@ -49,6 +53,7 @@ def format_file_doc(doc: dict) -> dict:
         "mimeType": doc.get("mimeType", "application/octet-stream"),
         "status": doc.get("status", "Ready for Agent"),
         "pageCount": doc.get("pageCount", 0),
+        "indexedChunks": doc.get("indexedChunks", 0),
         "extractionStatus": doc.get("extractionStatus", "pending"),
         "createdAt": iso_created,
         "date": formatted_date
@@ -93,7 +98,6 @@ async def upload_files(files: list[UploadFile] = File(...)):
         content = await uploaded_file.read()
         file_size = len(content)
 
-        import time, random
         unique_suffix = f"{int(time.time() * 1000)}-{random.randint(100000, 999999)}"
         base_name = os.path.splitext(filename)[0]
         safe_stored_name = f"{base_name}-{unique_suffix}.{ext}"
@@ -107,7 +111,7 @@ async def upload_files(files: list[UploadFile] = File(...)):
 
         # Text extraction
         try:
-            extracted = extract_document(content, filename, ext)
+            extracted = await asyncio.to_thread(extract_document, content, filename, ext)
             extraction_data = {
                 "extractedText": extracted.get("extractedText", ""),
                 "pages": extracted.get("pages", []),
@@ -136,6 +140,7 @@ async def upload_files(files: list[UploadFile] = File(...)):
             "data": Binary(content) if file_size < 15 * 1024 * 1024 else None,  # Keep under BSON limit
             "filePath": disk_path,
             "status": "Ready for Agent",
+            "indexedChunks": 0,
             "createdAt": now,
             "updatedAt": now,
             **extraction_data
@@ -143,11 +148,23 @@ async def upload_files(files: list[UploadFile] = File(...)):
 
         result = db.files.insert_one(record)
         record["_id"] = result.inserted_id
+
+        # Index chunks & embeddings into db.document_chunks for RAG retrieval
+        try:
+            chunk_count = await asyncio.to_thread(index_document_chunks, db, record)
+            record["indexedChunks"] = chunk_count
+            db.files.update_one(
+                {"_id": record["_id"]},
+                {"$set": {"indexedChunks": chunk_count}}
+            )
+        except Exception as rag_err:
+            print(f"[RAG Indexing Warning] Could not index {filename}: {rag_err}")
+
         saved_files.append(format_file_doc(record))
 
     return {
         "success": True,
-        "message": f"Successfully saved and extracted {len(saved_files)} file(s) to MongoDB!",
+        "message": f"Successfully saved, extracted, and indexed {len(saved_files)} file(s) to MongoDB!",
         "files": saved_files
     }
 
@@ -157,7 +174,7 @@ def get_extracted_content(file_id: str):
     try:
         doc = db.files.find_one(
             {"_id": ObjectId(file_id)},
-            {"originalName": 1, "extension": 1, "pageCount": 1, "extractionStatus": 1, "extractionError": 1, "pages": 1, "extractedText": 1}
+            {"originalName": 1, "extension": 1, "pageCount": 1, "indexedChunks": 1, "extractionStatus": 1, "extractionError": 1, "pages": 1, "extractedText": 1}
         )
         if not doc:
             raise HTTPException(status_code=404, detail="File not found")
@@ -198,7 +215,8 @@ def download_file(file_id: str):
 def delete_file(file_id: str):
     db = get_db()
     try:
-        doc = db.files.find_one({"_id": ObjectId(file_id)})
+        oid = ObjectId(file_id)
+        doc = db.files.find_one({"_id": oid})
         if not doc:
             raise HTTPException(status_code=404, detail="File not found")
 
@@ -208,10 +226,11 @@ def delete_file(file_id: str):
             except Exception:
                 pass
 
-        db.files.delete_one({"_id": ObjectId(file_id)})
+        db.files.delete_one({"_id": oid})
+        db.document_chunks.delete_many({"fileId": oid})
         return {
             "success": True,
-            "message": f"File '{doc.get('originalName')}' deleted from MongoDB."
+            "message": f"File '{doc.get('originalName')}' and its indexed RAG chunks deleted from MongoDB."
         }
     except Exception as e:
         raise HTTPException(status_code=500, detail=str(e))
@@ -229,9 +248,10 @@ def clear_all_files():
                     pass
 
         db.files.delete_many({})
+        db.document_chunks.delete_many({})
         return {
             "success": True,
-            "message": "All files cleared from MongoDB."
+            "message": "All files and indexed RAG chunks cleared from MongoDB."
         }
     except Exception as e:
         raise HTTPException(status_code=500, detail=str(e))

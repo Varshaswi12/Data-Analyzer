@@ -4,6 +4,7 @@ import json
 import time
 import asyncio
 from datetime import datetime
+from typing import List, Dict
 from bson import ObjectId
 from fastapi import APIRouter, HTTPException
 from fastapi.responses import StreamingResponse
@@ -16,6 +17,10 @@ from ..services.ml_engine import (
     run_autonomous_ml_pipeline,
     predict_with_saved_model,
     TABULAR_EXTS,
+)
+from ..services.rag import (
+    ensure_files_indexed,
+    retrieve_relevant_chunks,
 )
 
 router = APIRouter(prefix="/api/chat", tags=["chat"])
@@ -31,14 +36,37 @@ def format_conversation_summary(doc: dict) -> dict:
     }
 
 
-def format_conversation_full(doc: dict) -> dict:
+def format_conversation_full(doc: dict, db=None) -> dict:
+    all_fids = []
+    for m in doc.get("messages", []):
+        for fid in m.get("fileIds", []):
+            if ObjectId.is_valid(str(fid)):
+                all_fids.append(ObjectId(str(fid)))
+
+    files_map = {}
+    if db is not None and all_fids:
+        for fdoc in db.files.find(
+            {"_id": {"$in": all_fids}},
+            {"originalName": 1, "extension": 1, "sizeBytes": 1},
+        ):
+            files_map[str(fdoc["_id"])] = {
+                "id": str(fdoc["_id"]),
+                "originalName": fdoc.get("originalName", "Attached File"),
+                "extension": fdoc.get("extension", ""),
+                "sizeBytes": fdoc.get("sizeBytes", 0),
+            }
+
     messages = []
     for m in doc.get("messages", []):
         file_ids = [str(fid) for fid in m.get("fileIds", [])]
+        attachments = m.get("attachments") or [
+            files_map[fid] for fid in file_ids if fid in files_map
+        ]
         messages.append({
             "role": m.get("role"),
             "content": m.get("content"),
             "fileIds": file_ids,
+            "attachments": attachments,
             "workflowMeta": m.get("workflowMeta", {}),
             "createdAt": m.get("createdAt"),
         })
@@ -71,7 +99,7 @@ def get_conversation(conv_id: str):
         doc = db.conversations.find_one({"_id": ObjectId(conv_id)})
         if not doc:
             raise HTTPException(status_code=404, detail="Conversation not found")
-        return {"success": True, "conversation": format_conversation_full(doc)}
+        return {"success": True, "conversation": format_conversation_full(doc, db)}
     except Exception as e:
         raise HTTPException(status_code=500, detail=str(e))
 
@@ -96,11 +124,12 @@ def _load_and_heal_files(db, file_ids):
                     ext = f.get("extension") or f.get("originalName", "").split(".")[-1]
                     extracted = extract_document(raw_bytes, f.get("originalName", "file"), ext)
                     f["extractedText"] = extracted.get("extractedText", "")
+                    f["pages"] = extracted.get("pages", [])
                     db.files.update_one(
                         {"_id": f["_id"]},
                         {"$set": {
                             "extractedText": f["extractedText"],
-                            "pages": extracted.get("pages", []),
+                            "pages": f["pages"],
                             "pageCount": extracted.get("pageCount", 0),
                             "extractionStatus": "completed",
                             "extractionError": None,
@@ -109,6 +138,8 @@ def _load_and_heal_files(db, file_ids):
                 except Exception as ex:
                     print(f"[Auto-Extract Warning] Could not re-extract {f.get('originalName')}: {ex}")
         f.pop("data", None)
+
+    ensure_files_indexed(db, files)
     return files
 
 
@@ -127,12 +158,6 @@ def _extract_feature_overrides_from_prompt(prompt: str, feature_cols: list) -> d
 
 
 def _classify_prompt_mode(prompt: str) -> dict:
-    """
-    Determines whether the user wants:
-      - summary_only: concise summary without charts or PDF
-      - visual_report: full EDA + AutoML + visualizations + downloadable PDF
-      - quick_qa: direct question/answer on the data
-    """
     p = prompt.lower().strip()
 
     wants_visuals = bool(re.search(
@@ -148,7 +173,6 @@ def _classify_prompt_mode(prompt: str) -> dict:
         r"\b(summari[sz]e|summary|overview|tl;?dr|brief|highlights|key takeaways|gist)\b", p
     ))
 
-    # If user explicitly asks for visuals, ML, or a full/downloadable report, run the full visual + ML report
     if wants_visuals or wants_ml or wants_pdf:
         return {
             "mode": "visual_report",
@@ -157,7 +181,6 @@ def _classify_prompt_mode(prompt: str) -> dict:
             "generate_pdf": True,
         }
 
-    # If user asks to summarize (without mentioning charts/visuals/report/pdf), return ONLY a clean summary
     if is_summary:
         return {
             "mode": "summary_only",
@@ -166,13 +189,58 @@ def _classify_prompt_mode(prompt: str) -> dict:
             "generate_pdf": False,
         }
 
-    # Default for specific Q&A queries (e.g., "Which car has the longest range?")
     return {
         "mode": "quick_qa",
         "include_visuals": False,
         "run_automl": False,
         "generate_pdf": False,
     }
+
+
+def _apply_rag_context_to_files(files: List[dict], chunks: List[dict]) -> List[dict]:
+    """
+    Replaces bulky full-text payloads on non-tabular files with retrieved RAG excerpts
+    tagged by page/cell so run_document_agent stays grounded and fast.
+    """
+    grouped: Dict[str, List[dict]] = {}
+    for ch in chunks:
+        grouped.setdefault(ch["fileIdStr"], []).append(ch)
+
+    rag_files = []
+    for f in files:
+        fid = str(f["_id"])
+        ext = (f.get("extension") or f.get("originalName", "").split(".")[-1]).lower()
+        if ext in TABULAR_EXTS:
+            rag_files.append(f)
+            continue
+
+        matched = grouped.get(fid, [])
+        if matched:
+            f_copy = dict(f)
+            formatted_blocks = [
+                f"[{c['originalName']} | {c['locationLabel']}]\n{c['text']}"
+                for c in matched
+            ]
+            f_copy["extractedText"] = "\n\n---\n\n".join(formatted_blocks)
+            rag_files.append(f_copy)
+
+    # Also include files discovered across the wider library that weren't in the initial top-5
+    existing_ids = {str(f["_id"]) for f in rag_files}
+    for fid, matched in grouped.items():
+        if fid not in existing_ids and matched:
+            first = matched[0]
+            formatted_blocks = [
+                f"[{c['originalName']} | {c['locationLabel']}]\n{c['text']}"
+                for c in matched
+            ]
+            rag_files.append({
+                "_id": ObjectId(fid),
+                "originalName": first["originalName"],
+                "extension": first["extension"],
+                "extractedText": "\n\n---\n\n".join(formatted_blocks),
+            })
+
+    return rag_files or files
 
 
 @router.post("/stream")
@@ -251,7 +319,76 @@ async def stream_chat_with_agent(req: ChatRequest):
                 "elapsed": round(time.perf_counter() - workflow_start, 2),
             })
 
-            # --- STEP 2: AutoML Training / Live Prediction (ONLY when requested or predicting) ---
+            # --- STEP 1.5: Hybrid RAG Retrieval (for long docs or full-library search) ---
+            non_tabular_chars = sum(
+                len(f.get("extractedText") or "")
+                for f in files
+                if (f.get("extension") or f.get("originalName", "").split(".")[-1]).lower() not in TABULAR_EXTS
+            )
+            has_non_tabular_in_db = db.files.count_documents(
+                {"extension": {"$nin": list(TABULAR_EXTS)}}
+            ) > 0
+
+            should_run_rag = (
+                intent_cfg["mode"] != "summary_only"
+                and has_non_tabular_in_db
+                and (not req.fileIds or non_tabular_chars > 10000)
+            )
+
+            agent_files = files
+            rag_citations = []
+
+            if should_run_rag:
+                t_rag = time.perf_counter()
+                current_step = {
+                    "stepId": "rag",
+                    "label": "Searching indexed document chunks via hybrid RAG",
+                    "start": t_rag,
+                }
+                yield sse_event({
+                    "type": "step_start",
+                    "stepId": current_step["stepId"],
+                    "label": current_step["label"],
+                    "elapsed": round(time.perf_counter() - workflow_start, 2),
+                })
+
+                rag_res = await asyncio.to_thread(
+                    retrieve_relevant_chunks,
+                    db,
+                    prompt,
+                    req.fileIds if req.fileIds else None,
+                    8,
+                    4,
+                )
+
+                retrieved_chunks = rag_res.get("chunks", [])
+                if retrieved_chunks:
+                    agent_files = _apply_rag_context_to_files(files, retrieved_chunks)
+                    seen_cites = set()
+                    for ch in retrieved_chunks:
+                        tag = f"{ch['originalName']} ({ch['locationLabel']})"
+                        if tag not in seen_cites:
+                            seen_cites.add(tag)
+                            rag_citations.append(tag)
+
+                rag_dur = round(time.perf_counter() - t_rag, 2)
+                rag_step_info = {
+                    "stepId": "rag",
+                    "label": (
+                        f"Retrieved {len(retrieved_chunks)} passage(s) from "
+                        f"{rag_res.get('totalSearched', 0)} chunks across {rag_res.get('uniqueFiles', 0)} file(s)"
+                    ),
+                    "duration": rag_dur,
+                    "status": "done",
+                }
+                completed_steps.append(rag_step_info)
+                yield sse_event({
+                    "type": "step_done",
+                    **rag_step_info,
+                    "elapsed": round(time.perf_counter() - workflow_start, 2),
+                })
+
+            # --- STEP 2: AutoML Training / Live Prediction ---
             ml_context = None
             prediction_result = None
             has_tabular = any(
@@ -344,7 +481,7 @@ async def stream_chat_with_agent(req: ChatRequest):
                 if intent_cfg["mode"] == "summary_only"
                 else "Synthesizing insights, visualizations & executive report"
                 if intent_cfg["include_visuals"]
-                else "Analyzing data & formulating answer"
+                else "Analyzing retrieved passages & formulating answer"
             )
             current_step = {
                 "stepId": "agent",
@@ -361,7 +498,7 @@ async def stream_chat_with_agent(req: ChatRequest):
             agent_output = await asyncio.to_thread(
                 run_document_agent,
                 prompt=prompt,
-                files=files,
+                files=agent_files,
                 history=conv_doc.get("messages", []),
                 previous_report=previous_report,
                 ml_context=ml_context,
@@ -376,7 +513,7 @@ async def stream_chat_with_agent(req: ChatRequest):
                 "label": (
                     f"Generated document summary ({models_tag})"
                     if intent_cfg["mode"] == "summary_only"
-                    else f"Synthesized analytical report & citations ({models_tag})"
+                    else f"Synthesized grounded answer & citations ({models_tag})"
                 ),
                 "duration": step2_dur,
                 "status": "done",
@@ -388,7 +525,7 @@ async def stream_chat_with_agent(req: ChatRequest):
                 "elapsed": round(time.perf_counter() - workflow_start, 2),
             })
 
-            # --- STEP 4: Chart Rendering (ONLY when visuals are requested) ---
+            # --- STEP 4: Chart Rendering ---
             raw_charts = agent_output.get("charts", []) if intent_cfg["include_visuals"] else []
             pre_rendered_ml_charts = agent_output.get("mlCharts", []) if intent_cfg["include_visuals"] else []
             enriched_custom_charts = []
@@ -428,7 +565,11 @@ async def stream_chat_with_agent(req: ChatRequest):
                 for ch in all_enriched_charts
             ]
 
-            # --- STEP 5: PDF Report Generation (ONLY when report/PDF is requested) ---
+            merged_citations = list(dict.fromkeys(
+                (agent_output.get("citations") or []) + rag_citations
+            ))
+
+            # --- STEP 5: PDF Report Generation ---
             generated_pdf = None
             if intent_cfg["generate_pdf"]:
                 t3 = time.perf_counter()
@@ -449,7 +590,7 @@ async def stream_chat_with_agent(req: ChatRequest):
                     title=agent_output.get("goal") or "Data Analysis & ML Report",
                     markdown_text=agent_output["response"],
                     enriched_charts=all_enriched_charts,
-                    citations=agent_output.get("citations", []),
+                    citations=merged_citations,
                     db=db,
                 )
 
@@ -470,21 +611,32 @@ async def stream_chat_with_agent(req: ChatRequest):
             total_seconds = round(time.perf_counter() - workflow_start, 2)
             now = datetime.utcnow()
 
+            user_attachments = [
+                {
+                    "id": str(f["_id"]),
+                    "originalName": f.get("originalName", "Attached File"),
+                    "extension": f.get("extension", ""),
+                    "sizeBytes": f.get("sizeBytes", 0),
+                }
+                for f in files
+            ] if req.fileIds else []
+
             user_msg = {
                 "role": "user",
                 "content": prompt,
-                "fileIds": [f["_id"] for f in files],
+                "fileIds": [f["_id"] for f in files] if req.fileIds else [],
+                "attachments": user_attachments,
                 "createdAt": now,
             }
 
             assistant_msg = {
                 "role": "assistant",
                 "content": agent_output["response"],
-                "fileIds": [f["_id"] for f in files],
+                "fileIds": [f["_id"] for f in agent_files],
                 "workflowMeta": {
                     "goal": agent_output["goal"],
                     "plan": agent_output["plan"],
-                    "citations": agent_output["citations"],
+                    "citations": merged_citations,
                     "exportFormat": "pdf" if generated_pdf else "none",
                     "validated": agent_output["validated"],
                     "modelsUsed": agent_output.get("modelsUsed", []),
@@ -516,7 +668,7 @@ async def stream_chat_with_agent(req: ChatRequest):
                 "executionSteps": completed_steps,
                 "totalSeconds": total_seconds,
                 "meta": assistant_msg["workflowMeta"],
-                "conversation": format_conversation_full(conv_doc),
+                "conversation": format_conversation_full(conv_doc, db),
             })
 
         except Exception as e:
