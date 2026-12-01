@@ -12,7 +12,8 @@ except ImportError:
     genai = None
 
 TABULAR_EXTS = {"csv", "tsv", "xlsx", "xls", "parquet"}
-EMBED_MODEL = os.getenv("GEMINI_EMBED_MODEL", "text-embedding-004")
+EMBED_MODEL = os.getenv("GEMINI_EMBED_MODEL", "gemini-embedding-001")
+_EMBEDDING_DISABLED = False
 
 
 def _get_genai_client():
@@ -24,14 +25,16 @@ def _get_genai_client():
 
 def _embed_texts(texts: List[str]) -> List[Optional[List[float]]]:
     """Generates dense vector embeddings in batches via Google GenAI."""
-    if not texts:
-        return []
+    global _EMBEDDING_DISABLED
+    if not texts or _EMBEDDING_DISABLED:
+        return [None] * len(texts)
+
     client = _get_genai_client()
     if not client:
         return [None] * len(texts)
 
     embeddings: List[Optional[List[float]]] = []
-    batch_size = 50
+    batch_size = 100
     for i in range(0, len(texts), batch_size):
         batch = texts[i : i + batch_size]
         try:
@@ -42,8 +45,10 @@ def _embed_texts(texts: List[str]) -> List[Optional[List[float]]]:
             for emb in res.embeddings:
                 embeddings.append(list(emb.values))
         except Exception as e:
-            print(f"[RAG Embedding Warning] Falling back to lexical scoring: {e}")
-            embeddings.extend([None] * len(batch))
+            print(f"[RAG Embedding Warning] Falling back to lexical scoring ({EMBED_MODEL}): {e}")
+            _EMBEDDING_DISABLED = True
+            embeddings.extend([None] * (len(texts) - len(embeddings)))
+            break
     return embeddings
 
 
@@ -164,8 +169,14 @@ def ensure_files_indexed(db, files: List[dict]) -> int:
         ext = (f.get("extension") or f.get("originalName", "").split(".")[-1]).lower()
         if ext in TABULAR_EXTS or not (f.get("extractedText") or "").strip():
             continue
-        existing_count = db.document_chunks.count_documents({"fileId": f["_id"]})
-        if existing_count == 0:
+        # Re-index if missing OR if previously saved with null embeddings
+        valid_count = db.document_chunks.count_documents({
+            "fileId": f["_id"],
+            "embedding": {"$ne": None},
+        })
+        if valid_count == 0 and not _EMBEDDING_DISABLED:
+            total_indexed += index_document_chunks(db, f)
+        elif db.document_chunks.count_documents({"fileId": f["_id"]}) == 0:
             total_indexed += index_document_chunks(db, f)
     return total_indexed
 
@@ -222,7 +233,7 @@ def retrieve_relevant_chunks(
                 vec_sim = float(np.dot(q_vec, c_vec) / (q_norm * c_norm))
 
         # Hybrid score: 75% semantic vector + 25% exact keyword match
-        final_score = (0.75 * vec_sim + 0.25 * lex) if q_vec is not None else lex
+        final_score = (0.75 * vec_sim + 0.25 * lex) if (q_vec is not None and emb) else lex
         scored.append((final_score, c))
 
     scored.sort(key=lambda x: x[0], reverse=True)

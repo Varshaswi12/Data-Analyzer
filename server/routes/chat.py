@@ -6,7 +6,7 @@ import asyncio
 from datetime import datetime
 from typing import List, Dict
 from bson import ObjectId
-from fastapi import APIRouter, HTTPException
+from fastapi import APIRouter, HTTPException, Depends, Header
 from fastapi.responses import StreamingResponse
 from ..db import get_db
 from ..models import ChatRequest
@@ -22,6 +22,7 @@ from ..services.rag import (
     ensure_files_indexed,
     retrieve_relevant_chunks,
 )
+from .auth import get_current_user_id
 
 router = APIRouter(prefix="/api/chat", tags=["chat"])
 
@@ -82,10 +83,17 @@ def format_conversation_full(doc: dict, db=None) -> dict:
 
 
 @router.get("/")
-def list_conversations():
+def list_conversations(user_id: str = Depends(get_current_user_id)):
     try:
         db = get_db()
-        cursor = db.conversations.find({}, {"title": 1, "updatedAt": 1, "createdAt": 1}).sort("updatedAt", -1).limit(20)
+        cursor = (
+            db.conversations.find(
+                {"userId": user_id},
+                {"title": 1, "updatedAt": 1, "createdAt": 1},
+            )
+            .sort("updatedAt", -1)
+            .limit(50)
+        )
         conversations = [format_conversation_summary(doc) for doc in cursor]
         return {"success": True, "conversations": conversations}
     except Exception as e:
@@ -93,25 +101,27 @@ def list_conversations():
 
 
 @router.get("/{conv_id}")
-def get_conversation(conv_id: str):
+def get_conversation(conv_id: str, user_id: str = Depends(get_current_user_id)):
     try:
         db = get_db()
-        doc = db.conversations.find_one({"_id": ObjectId(conv_id)})
+        doc = db.conversations.find_one({"_id": ObjectId(conv_id), "userId": user_id})
         if not doc:
             raise HTTPException(status_code=404, detail="Conversation not found")
         return {"success": True, "conversation": format_conversation_full(doc, db)}
+    except HTTPException:
+        raise
     except Exception as e:
         raise HTTPException(status_code=500, detail=str(e))
 
 
-def _load_and_heal_files(db, file_ids):
+def _load_and_heal_files(db, file_ids, user_id: str):
     files = []
     if file_ids:
-        valid_ids = [ObjectId(fid) for fid in file_ids if ObjectId.is_valid(fid)]
+        valid_ids = [ObjectId(fid) for fid in file_ids if ObjectId.is_valid(str(fid))]
         if valid_ids:
-            files = list(db.files.find({"_id": {"$in": valid_ids}}))
+            files = list(db.files.find({"_id": {"$in": valid_ids}, "userId": user_id}))
     else:
-        files = list(db.files.find({}).sort("createdAt", -1).limit(5))
+        files = list(db.files.find({"userId": user_id}).sort("createdAt", -1).limit(5))
 
     for f in files:
         if not (f.get("extractedText") or "").strip():
@@ -126,7 +136,7 @@ def _load_and_heal_files(db, file_ids):
                     f["extractedText"] = extracted.get("extractedText", "")
                     f["pages"] = extracted.get("pages", [])
                     db.files.update_one(
-                        {"_id": f["_id"]},
+                        {"_id": f["_id"], "userId": user_id},
                         {"$set": {
                             "extractedText": f["extractedText"],
                             "pages": f["pages"],
@@ -155,6 +165,38 @@ def _extract_feature_overrides_from_prompt(prompt: str, feature_cols: list) -> d
             except ValueError:
                 overrides[col] = raw_val
     return overrides
+
+
+def _should_use_workspace_pipeline(prompt: str, has_attached_files: bool, conv_has_files: bool) -> bool:
+    if has_attached_files:
+        return True
+
+    p = prompt.lower().strip()
+    cleaned = re.sub(r"[^\w\s]", "", p).strip()
+
+    casual_phrases = {
+        "hi", "hii", "hiii", "hello", "hey", "heyy", "yo", "sup",
+        "good morning", "good afternoon", "good evening", "good night",
+        "how are you", "how r u", "whats up", "what is up",
+        "thanks", "thank you", "thx", "ok", "okay", "cool", "great", "nice",
+        "bye", "goodbye", "see you", "who are you", "what can you do", "help"
+    }
+    if cleaned in casual_phrases or len(cleaned) <= 3:
+        return False
+
+    workspace_intent = bool(re.search(
+        r"\b(file|files|document|documents|doc|docx|pdf|csv|xlsx|excel|notebook|ipynb|resume|cv|"
+        r"dataset|data|report|chart|graph|plot|visuali[sz]e|summari[sz]e|summary|library|uploaded|"
+        r"extract|analyze|analyse|model|train|predict|forecast|table|page|section|according to|based on)\b",
+        p,
+    ))
+    if workspace_intent:
+        return True
+
+    if conv_has_files:
+        return True
+
+    return False
 
 
 def _classify_prompt_mode(prompt: str) -> dict:
@@ -198,10 +240,6 @@ def _classify_prompt_mode(prompt: str) -> dict:
 
 
 def _apply_rag_context_to_files(files: List[dict], chunks: List[dict]) -> List[dict]:
-    """
-    Replaces bulky full-text payloads on non-tabular files with retrieved RAG excerpts
-    tagged by page/cell so run_document_agent stays grounded and fast.
-    """
     grouped: Dict[str, List[dict]] = {}
     for ch in chunks:
         grouped.setdefault(ch["fileIdStr"], []).append(ch)
@@ -224,7 +262,6 @@ def _apply_rag_context_to_files(files: List[dict], chunks: List[dict]) -> List[d
             f_copy["extractedText"] = "\n\n---\n\n".join(formatted_blocks)
             rag_files.append(f_copy)
 
-    # Also include files discovered across the wider library that weren't in the initial top-5
     existing_ids = {str(f["_id"]) for f in rag_files}
     for fid, matched in grouped.items():
         if fid not in existing_ids and matched:
@@ -244,10 +281,16 @@ def _apply_rag_context_to_files(files: List[dict], chunks: List[dict]) -> List[d
 
 
 @router.post("/stream")
-async def stream_chat_with_agent(req: ChatRequest):
+async def stream_chat_with_agent(
+    req: ChatRequest,
+    user_id: str = Depends(get_current_user_id),
+    authorization: str = Header(default=""),
+):
     prompt = req.prompt.strip()
     if not prompt:
         raise HTTPException(status_code=400, detail="Prompt is required.")
+
+    raw_token = authorization.split(" ", 1)[1].strip() if authorization.startswith("Bearer ") else ""
 
     def sse_event(payload: dict) -> str:
         return f"data: {json.dumps(payload, default=str)}\n\n"
@@ -255,10 +298,129 @@ async def stream_chat_with_agent(req: ChatRequest):
     async def event_generator():
         workflow_start = time.perf_counter()
         completed_steps = []
-        current_step = {"stepId": "init", "label": "Initializing task", "start": workflow_start}
+        current_step = {"stepId": "init", "label": "Thinking", "start": workflow_start}
 
         try:
             db = get_db()
+
+            conv_doc = None
+            if req.conversationId:
+                try:
+                    conv_doc = db.conversations.find_one({
+                        "_id": ObjectId(req.conversationId),
+                        "userId": user_id,
+                    })
+                except Exception:
+                    conv_doc = None
+
+            if not conv_doc:
+                conv_doc = {
+                    "userId": user_id,
+                    "title": prompt[:60],
+                    "messages": [],
+                    "createdAt": datetime.utcnow(),
+                    "updatedAt": datetime.utcnow(),
+                }
+                res = db.conversations.insert_one(conv_doc)
+                conv_doc["_id"] = res.inserted_id
+
+            effective_file_ids = list(req.fileIds or [])
+            if (
+                req.editMessageIndex is not None
+                and 0 <= req.editMessageIndex < len(conv_doc.get("messages", []))
+            ):
+                target_msg = conv_doc["messages"][req.editMessageIndex]
+                if not effective_file_ids and target_msg.get("fileIds"):
+                    effective_file_ids = [str(fid) for fid in target_msg["fileIds"]]
+                conv_doc["messages"] = conv_doc["messages"][: req.editMessageIndex]
+                if req.editMessageIndex == 0:
+                    conv_doc["title"] = prompt[:60]
+
+            conv_has_files = any(
+                bool(m.get("fileIds")) for m in conv_doc.get("messages", [])
+            )
+            use_workspace_pipeline = _should_use_workspace_pipeline(
+                prompt,
+                has_attached_files=bool(effective_file_ids),
+                conv_has_files=conv_has_files,
+            )
+
+            # =========================================================================
+            # FAST CONVERSATIONAL PATH
+            # =========================================================================
+            if not use_workspace_pipeline:
+                agent_output = await asyncio.to_thread(
+                    run_document_agent,
+                    prompt=prompt,
+                    files=[],
+                    history=conv_doc.get("messages", []),
+                    previous_report=None,
+                    ml_context=None,
+                    prediction_result=None,
+                    response_mode="quick_qa",
+                )
+
+                total_seconds = round(time.perf_counter() - workflow_start, 2)
+                now = datetime.utcnow()
+
+                user_msg = {
+                    "role": "user",
+                    "content": prompt,
+                    "fileIds": [],
+                    "attachments": [],
+                    "createdAt": now,
+                }
+
+                assistant_msg = {
+                    "role": "assistant",
+                    "content": agent_output["response"],
+                    "fileIds": [],
+                    "workflowMeta": {
+                        "goal": "",
+                        "plan": [],
+                        "citations": [],
+                        "exportFormat": "none",
+                        "validated": True,
+                        "modelsUsed": agent_output.get("modelsUsed", []),
+                        "rawCharts": [],
+                        "charts": [],
+                        "generatedPdf": None,
+                        "executionSteps": [],
+                        "totalSeconds": total_seconds,
+                        "failed": False,
+                    },
+                    "createdAt": now,
+                }
+
+                conv_doc["messages"].append(user_msg)
+                conv_doc["messages"].append(assistant_msg)
+                conv_doc["updatedAt"] = now
+
+                db.conversations.update_one(
+                    {"_id": conv_doc["_id"], "userId": user_id},
+                    {"$set": {
+                        "title": conv_doc["title"],
+                        "messages": conv_doc["messages"],
+                        "updatedAt": now,
+                    }},
+                )
+
+                yield sse_event({
+                    "type": "complete",
+                    "success": True,
+                    "reply": agent_output["response"],
+                    "charts": [],
+                    "generatedPdf": None,
+                    "executionSteps": [],
+                    "totalSeconds": total_seconds,
+                    "meta": assistant_msg["workflowMeta"],
+                    "conversation": format_conversation_full(conv_doc, db),
+                })
+                return
+
+            # =========================================================================
+            # FULL WORKSPACE / DOCUMENT / RAG / AUTOML PIPELINE
+            # =========================================================================
             intent_cfg = _classify_prompt_mode(prompt)
 
             # --- STEP 1: Context, Memory & Document Extraction ---
@@ -275,25 +437,18 @@ async def stream_chat_with_agent(req: ChatRequest):
                 "elapsed": round(time.perf_counter() - workflow_start, 2),
             })
 
-            conv_doc = None
-            if req.conversationId:
-                try:
-                    conv_doc = db.conversations.find_one({"_id": ObjectId(req.conversationId)})
-                except Exception:
-                    conv_doc = None
-
-            if not conv_doc:
-                conv_doc = {
-                    "title": prompt[:60],
-                    "messages": [],
-                    "createdAt": datetime.utcnow(),
-                    "updatedAt": datetime.utcnow(),
-                }
-                res = db.conversations.insert_one(conv_doc)
-                conv_doc["_id"] = res.inserted_id
-
             conv_id_str = str(conv_doc["_id"])
-            files = await asyncio.to_thread(_load_and_heal_files, db, req.fileIds)
+
+            if not effective_file_ids and conv_has_files:
+                seen_fids = []
+                for m in conv_doc.get("messages", []):
+                    for fid in m.get("fileIds", []):
+                        fid_s = str(fid)
+                        if fid_s not in seen_fids:
+                            seen_fids.append(fid_s)
+                effective_file_ids = seen_fids
+
+            files = await asyncio.to_thread(_load_and_heal_files, db, effective_file_ids, user_id)
 
             previous_report = None
             for msg in reversed(conv_doc.get("messages", [])):
@@ -319,20 +474,23 @@ async def stream_chat_with_agent(req: ChatRequest):
                 "elapsed": round(time.perf_counter() - workflow_start, 2),
             })
 
-            # --- STEP 1.5: Hybrid RAG Retrieval (for long docs or full-library search) ---
+            # --- STEP 1.5: Hybrid RAG Retrieval (User-Scoped) ---
+            user_non_tabular_docs = list(db.files.find(
+                {"userId": user_id, "extension": {"$nin": list(TABULAR_EXTS)}},
+                {"_id": 1}
+            ))
+            user_non_tabular_ids = [str(d["_id"]) for d in user_non_tabular_docs]
+
             non_tabular_chars = sum(
                 len(f.get("extractedText") or "")
                 for f in files
                 if (f.get("extension") or f.get("originalName", "").split(".")[-1]).lower() not in TABULAR_EXTS
             )
-            has_non_tabular_in_db = db.files.count_documents(
-                {"extension": {"$nin": list(TABULAR_EXTS)}}
-            ) > 0
 
             should_run_rag = (
                 intent_cfg["mode"] != "summary_only"
-                and has_non_tabular_in_db
-                and (not req.fileIds or non_tabular_chars > 10000)
+                and len(user_non_tabular_ids) > 0
+                and (not effective_file_ids or non_tabular_chars > 10000)
             )
 
             agent_files = files
@@ -352,11 +510,12 @@ async def stream_chat_with_agent(req: ChatRequest):
                     "elapsed": round(time.perf_counter() - workflow_start, 2),
                 })
 
+                target_rag_ids = effective_file_ids if effective_file_ids else user_non_tabular_ids
                 rag_res = await asyncio.to_thread(
                     retrieve_relevant_chunks,
                     db,
                     prompt,
-                    req.fileIds if req.fileIds else None,
+                    target_rag_ids,
                     8,
                     4,
                 )
@@ -569,7 +728,7 @@ async def stream_chat_with_agent(req: ChatRequest):
                 (agent_output.get("citations") or []) + rag_citations
             ))
 
-            # --- STEP 5: PDF Report Generation ---
+            # --- STEP 5: PDF Report Generation (User-Scoped) ---
             generated_pdf = None
             if intent_cfg["generate_pdf"]:
                 t3 = time.perf_counter()
@@ -593,6 +752,14 @@ async def stream_chat_with_agent(req: ChatRequest):
                     citations=merged_citations,
                     db=db,
                 )
+
+                if generated_pdf and generated_pdf.get("fileId"):
+                    db.files.update_one(
+                        {"_id": ObjectId(generated_pdf["fileId"])},
+                        {"$set": {"userId": user_id}},
+                    )
+                    if raw_token:
+                        generated_pdf["downloadUrl"] = f"{generated_pdf['downloadUrl']}?token={raw_token}"
 
                 step4_dur = round(time.perf_counter() - t3, 2)
                 step4_info = {
@@ -655,8 +822,12 @@ async def stream_chat_with_agent(req: ChatRequest):
             conv_doc["updatedAt"] = now
 
             db.conversations.update_one(
-                {"_id": conv_doc["_id"]},
-                {"$set": {"messages": conv_doc["messages"], "updatedAt": now}},
+                {"_id": conv_doc["_id"], "userId": user_id},
+                {"$set": {
+                    "title": conv_doc["title"],
+                    "messages": conv_doc["messages"],
+                    "updatedAt": now,
+                }},
             )
 
             yield sse_event({

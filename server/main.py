@@ -6,6 +6,7 @@ from fastapi.middleware.cors import CORSMiddleware
 from .db import check_db_connection, get_db
 from .routes.files import router as files_router
 from .routes.chat import router as chat_router
+from .routes.auth import router as auth_router
 
 load_dotenv()
 
@@ -38,6 +39,7 @@ def health_check():
         }
     }
 
+app.include_router(auth_router)
 app.include_router(files_router)
 app.include_router(chat_router)
 

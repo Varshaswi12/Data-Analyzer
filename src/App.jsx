@@ -19,8 +19,11 @@ import {
   Send,
   ChevronDown,
   ChevronRight,
-  XCircle
+  XCircle,
+  Pencil,
+  LogOut
 } from 'lucide-react';
+import LoginPage from './components/LoginPage';
 
 // List of allowed document and dataset extensions
 const ALLOWED_EXTENSIONS = [
@@ -396,6 +399,17 @@ function ExecutionDropdown({
 }
 
 export default function App() {
+  // Authentication State
+  const [currentUser, setCurrentUser] = useState(() => {
+    try {
+      const saved = localStorage.getItem('filespace_user');
+      return saved ? JSON.parse(saved) : null;
+    } catch {
+      return null;
+    }
+  });
+  const [authToken, setAuthToken] = useState(() => localStorage.getItem('filespace_token') || null);
+
   const [uploadedFiles, setUploadedFiles] = useState([]);
   const [stagedFiles, setStagedFiles] = useState([]);
   const [isSubmitting, setIsSubmitting] = useState(false);
@@ -411,18 +425,14 @@ export default function App() {
   const [activeConversationId, setActiveConversationId] = useState(null);
   const [messages, setMessages] = useState([]);
 
+  // Inline Prompt Edit State (ChatGPT / Gemini style)
+  const [editingIndex, setEditingIndex] = useState(null);
+  const [editingText, setEditingText] = useState('');
+
   // Live Task Execution & Timestamp Tracking
   const [liveSteps, setLiveSteps] = useState([]);
   const [activeStepStart, setActiveStepStart] = useState(null);
   const [nowTick, setNowTick] = useState(Date.now());
-
-  const [dbStatus, setDbStatus] = useState({
-    connected: false,
-    checking: true,
-    name: '',
-    host: '',
-    isAtlas: false
-  });
 
   const fileInputRef = useRef(null);
   const speechRecognitionRef = useRef(null);
@@ -433,8 +443,10 @@ export default function App() {
   }, []);
 
   useEffect(() => {
-    chatEndRef.current?.scrollIntoView({ behavior: 'smooth' });
-  }, [messages, isSubmitting, liveSteps]);
+    if (editingIndex === null) {
+      chatEndRef.current?.scrollIntoView({ behavior: 'smooth' });
+    }
+  }, [messages, isSubmitting, liveSteps, editingIndex]);
 
   // Live 100ms ticker for active task elapsed time
   useEffect(() => {
@@ -444,6 +456,41 @@ export default function App() {
     }, 100);
     return () => clearInterval(interval);
   }, [isSubmitting]);
+
+  const handleAuthSuccess = (user, token) => {
+    setCurrentUser(user);
+    setAuthToken(token);
+  };
+
+  const handleLogout = () => {
+    localStorage.removeItem('filespace_token');
+    localStorage.removeItem('filespace_user');
+    setCurrentUser(null);
+    setAuthToken(null);
+    setUploadedFiles([]);
+    setConversations([]);
+    setActiveConversationId(null);
+    setMessages([]);
+    setStagedFiles([]);
+    setEditingIndex(null);
+    setEditingText('');
+    setErrorMessage(null);
+    setSuccessMessage(null);
+  };
+
+  // Authenticated fetch wrapper that automatically injects JWT and handles 401 session expiry
+  const authFetch = async (url, options = {}) => {
+    const token = localStorage.getItem('filespace_token');
+    const headers = {
+      ...(options.headers || {}),
+      ...(token ? { Authorization: `Bearer ${token}` } : {})
+    };
+    const res = await fetch(url, { ...options, headers });
+    if (res.status === 401) {
+      handleLogout();
+    }
+    return res;
+  };
 
   const toggleVoiceRecording = () => {
     if (isRecording) {
@@ -497,29 +544,9 @@ export default function App() {
     return filename.slice((filename.lastIndexOf('.') - 1 >>> 0) + 2).toLowerCase();
   };
 
-  const checkHealth = async () => {
-    try {
-      const res = await fetch('/api/health');
-      if (res.ok) {
-        const data = await res.json();
-        setDbStatus({
-          connected: Boolean(data.database?.connected),
-          checking: false,
-          name: data.database?.name || '',
-          host: data.database?.host || '',
-          isAtlas: Boolean(data.database?.isAtlas)
-        });
-      } else {
-        setDbStatus({ connected: false, checking: false, name: '', host: '', isAtlas: false });
-      }
-    } catch {
-      setDbStatus({ connected: false, checking: false, name: '', host: '', isAtlas: false });
-    }
-  };
-
   const fetchFiles = async () => {
     try {
-      const res = await fetch('/api/files/');
+      const res = await authFetch('/api/files/');
       if (res.ok) {
         const data = await res.json();
         if (data.success && Array.isArray(data.files)) {
@@ -533,7 +560,7 @@ export default function App() {
 
   const fetchConversations = async () => {
     try {
-      const res = await fetch('/api/chat/');
+      const res = await authFetch('/api/chat/');
       if (res.ok) {
         const data = await res.json();
         if (data.success && Array.isArray(data.conversations)) {
@@ -546,10 +573,15 @@ export default function App() {
   };
 
   useEffect(() => {
-    checkHealth();
+    if (!currentUser || !authToken) return;
     fetchFiles();
     fetchConversations();
-  }, []);
+  }, [currentUser, authToken]);
+
+  // Show Login / Sign Up page if user is not logged in
+  if (!currentUser || !authToken) {
+    return <LoginPage onAuthSuccess={handleAuthSuccess} />;
+  }
 
   const handleStageFiles = (files) => {
     if (!files || files.length === 0) return;
@@ -606,9 +638,22 @@ export default function App() {
     }
   };
 
-  // Submit prompt + any staged files with ChatGPT-style single-step progress + failure reporting
-  const handleSubmitWorkflow = async () => {
-    const trimmedPrompt = promptText.trim();
+  const startEditingMessage = (index, currentContent) => {
+    if (isSubmitting) return;
+    setEditingIndex(index);
+    setEditingText(currentContent);
+    setErrorMessage(null);
+  };
+
+  const cancelEditingMessage = () => {
+    setEditingIndex(null);
+    setEditingText('');
+  };
+
+  // Submit new prompt OR edited prompt (with editIndex)
+  const handleSubmitWorkflow = async (overridePrompt = null, editIndex = null) => {
+    const rawPrompt = overridePrompt !== null ? overridePrompt : promptText;
+    const trimmedPrompt = rawPrompt.trim();
 
     if (!trimmedPrompt) {
       setErrorMessage('Prompt is required: Please describe what you want to generate or analyze before submitting.');
@@ -626,22 +671,44 @@ export default function App() {
       setSuccessMessage(null);
       setLiveSteps([]);
 
-      let newlyUploadedIds = [];
-      const filesToUpload = [...stagedFiles];
+      const isEditing = editIndex !== null && editIndex >= 0;
+      const originalTargetMsg = isEditing ? messages[editIndex] : null;
+      const inheritedFileIds = isEditing ? (originalTargetMsg?.fileIds || []) : [];
+      const inheritedAttachments = isEditing
+        ? (originalTargetMsg?.attachments?.length > 0
+            ? originalTargetMsg.attachments
+            : (originalTargetMsg?.attachedNames || []).map((name) => ({
+                originalName: name,
+                extension: getFileExtension(name)
+              })))
+        : [];
 
-      const initialAttachments = filesToUpload.map((f) => ({
-        originalName: f.name,
-        extension: getFileExtension(f.name)
-      }));
+      let newlyUploadedIds = [...inheritedFileIds];
+      const filesToUpload = isEditing ? [] : [...stagedFiles];
+
+      const initialAttachments = isEditing
+        ? inheritedAttachments
+        : filesToUpload.map((f) => ({
+            originalName: f.name,
+            extension: getFileExtension(f.name)
+          }));
 
       const userMsg = {
         role: 'user',
         content: trimmedPrompt,
+        fileIds: newlyUploadedIds,
         attachments: initialAttachments,
-        attachedNames: filesToUpload.map((f) => f.name)
+        attachedNames: initialAttachments.map((a) => a.originalName)
       };
-      setMessages((prev) => [...prev, userMsg]);
-      setPromptText('');
+
+      if (isEditing) {
+        setMessages((prev) => [...prev.slice(0, editIndex), userMsg]);
+        setEditingIndex(null);
+        setEditingText('');
+      } else {
+        setMessages((prev) => [...prev, userMsg]);
+        setPromptText('');
+      }
 
       if (filesToUpload.length > 0) {
         currentUploadStart = performance.now();
@@ -661,7 +728,7 @@ export default function App() {
           formData.append('files', file);
         });
 
-        const uploadRes = await fetch('/api/files/upload', {
+        const uploadRes = await authFetch('/api/files/upload', {
           method: 'POST',
           body: formData
         });
@@ -697,16 +764,16 @@ export default function App() {
         newlyUploadedIds = (uploadResult.files || []).map((f) => f.id);
         setStagedFiles([]);
         await fetchFiles();
-        await checkHealth();
       }
 
-      const streamRes = await fetch('/api/chat/stream', {
+      const streamRes = await authFetch('/api/chat/stream', {
         method: 'POST',
         headers: { 'Content-Type': 'application/json' },
         body: JSON.stringify({
           prompt: trimmedPrompt,
           conversationId: activeConversationId,
-          fileIds: newlyUploadedIds
+          fileIds: newlyUploadedIds,
+          editMessageIndex: isEditing ? editIndex : null
         })
       });
 
@@ -860,6 +927,16 @@ export default function App() {
     }
   };
 
+  const handleEditKeyDown = (e, index) => {
+    if (e.key === 'Enter' && !e.shiftKey) {
+      e.preventDefault();
+      handleSubmitWorkflow(editingText, index);
+    } else if (e.key === 'Escape') {
+      e.preventDefault();
+      cancelEditingMessage();
+    }
+  };
+
   const handlePasteFiles = (e) => {
     const clipboard = e.clipboardData;
     if (!clipboard) return;
@@ -885,11 +962,13 @@ export default function App() {
 
   const handleLoadConversation = async (id) => {
     try {
-      const res = await fetch(`/api/chat/${id}`);
+      const res = await authFetch(`/api/chat/${id}`);
       const data = await res.json();
       if (res.ok && data.success && data.conversation) {
         setActiveConversationId(data.conversation._id);
         setMessages(data.conversation.messages || []);
+        setEditingIndex(null);
+        setEditingText('');
         setLiveSteps([]);
         setActiveTab('chat');
       }
@@ -903,6 +982,8 @@ export default function App() {
     setMessages([]);
     setPromptText('');
     setStagedFiles([]);
+    setEditingIndex(null);
+    setEditingText('');
     setLiveSteps([]);
     setErrorMessage(null);
     setSuccessMessage(null);
@@ -911,39 +992,49 @@ export default function App() {
 
   const handleDeleteFile = async (id, name) => {
     try {
-      const res = await fetch(`/api/files/${id}`, { method: 'DELETE' });
+      const res = await authFetch(`/api/files/${id}`, { method: 'DELETE' });
       const data = await res.json();
       if (res.ok && data.success) {
         setUploadedFiles((prev) => prev.filter((f) => f.id !== id));
-        setSuccessMessage(`File "${name}" removed from MongoDB.`);
+        setSuccessMessage(`File "${name}" removed from Library.`);
       } else {
-        setErrorMessage(data.message || 'Failed to delete file from database.');
+        setErrorMessage(data.message || 'Failed to delete file.');
       }
     } catch {
-      setErrorMessage('Failed to connect to database to delete file.');
+      setErrorMessage('Failed to connect to server to delete file.');
     }
   };
 
   const handleClearAll = async () => {
     if (uploadedFiles.length === 0) return;
-    if (!window.confirm('Are you sure you want to delete all saved files from MongoDB?')) return;
+    if (!window.confirm('Are you sure you want to delete all saved files?')) return;
 
     try {
-      const res = await fetch('/api/files', { method: 'DELETE' });
+      const res = await authFetch('/api/files/', { method: 'DELETE' });
       const data = await res.json();
       if (res.ok && data.success) {
         setUploadedFiles([]);
-        setSuccessMessage('All files deleted from MongoDB.');
+        setSuccessMessage('All files deleted.');
       } else {
         setErrorMessage(data.message || 'Failed to clear files.');
       }
     } catch {
-      setErrorMessage('Failed to connect to database to clear files.');
+      setErrorMessage('Failed to connect to server to clear files.');
     }
   };
 
   const handleDownload = (id) => {
-    window.open(`/api/files/${id}/download`, '_blank');
+    const token = localStorage.getItem('filespace_token');
+    const query = token ? `?token=${encodeURIComponent(token)}` : '';
+    window.open(`/api/files/${id}/download${query}`, '_blank');
+  };
+
+  const getAuthenticatedPdfUrl = (rawUrl) => {
+    if (!rawUrl) return '#';
+    const token = localStorage.getItem('filespace_token');
+    if (!token || rawUrl.includes('token=')) return rawUrl;
+    const separator = rawUrl.includes('?') ? '&' : '?';
+    return `${rawUrl}${separator}token=${encodeURIComponent(token)}`;
   };
 
   const renderFileIcon = (type) => {
@@ -998,10 +1089,10 @@ export default function App() {
   return (
     <div className="h-screen w-full bg-[#eef1f5] flex flex-col md:flex-row overflow-hidden">
       {/* ================= LEFT SIDEBAR ================= */}
-      <aside className="w-full md:w-60 lg:w-64 shrink-0 p-5 md:p-6 border-b md:border-b-0 md:border-r border-[#dfe4ea] flex flex-col justify-between bg-[#fbfcfd] select-none h-auto md:h-full overflow-y-auto">
-        <div>
+      <aside className="w-full md:w-60 lg:w-64 shrink-0 p-5 md:p-6 border-b md:border-b-0 md:border-r border-[#dfe4ea] flex flex-col justify-between bg-[#fbfcfd] select-none h-auto md:h-full overflow-hidden">
+        <div className="flex-1 flex flex-col min-h-0">
           {/* Logo */}
-          <div className="flex items-center gap-3 mb-8">
+          <div className="flex items-center gap-3 mb-7 shrink-0">
             <div className="w-9 h-9 rounded-xl bg-[#172033] text-white flex items-center justify-center shadow-[0_8px_20px_rgba(23,32,51,0.18)]">
               <Database className="w-[17px] h-[17px] stroke-[1.8]" />
             </div>
@@ -1015,14 +1106,14 @@ export default function App() {
           <button
             onClick={handleNewChat}
             disabled={isSubmitting}
-            className="w-full bg-[#172033] hover:bg-[#26324a] transition-all text-white text-[13px] font-semibold py-3 px-4 rounded-xl flex items-center justify-center gap-2 shadow-[0_10px_24px_rgba(23,32,51,0.18)] cursor-pointer mb-7 disabled:opacity-50"
+            className="w-full shrink-0 bg-[#172033] hover:bg-[#26324a] transition-all text-white text-[13px] font-semibold py-3 px-4 rounded-xl flex items-center justify-center gap-2 shadow-[0_10px_24px_rgba(23,32,51,0.18)] cursor-pointer mb-6 disabled:opacity-50"
           >
             <Plus className="w-4 h-4 text-white stroke-[2.5]" />
             <span>New task</span>
           </button>
 
           {/* WORKSPACE Section */}
-          <div className="mb-6">
+          <div className="mb-5 shrink-0">
             <span className="text-[11px] font-semibold uppercase tracking-wider text-slate-400 block px-1 mb-2">
               WORKSPACE
             </span>
@@ -1060,8 +1151,9 @@ export default function App() {
             </nav>
           </div>
 
-          <section className="mt-8">
-            <p className="px-1 text-[11px] font-semibold uppercase tracking-wider text-slate-400">
+          {/* CHAT HISTORY Section — stretches all the way to the user badge */}
+          <section className="flex-1 flex flex-col min-h-0 mt-2">
+            <p className="px-1 text-[11px] font-semibold uppercase tracking-wider text-slate-400 shrink-0">
               Chat history
             </p>
             {conversations.length === 0 ? (
@@ -1075,12 +1167,12 @@ export default function App() {
                 </p>
               </div>
             ) : (
-              <div className="mt-2 space-y-1 max-h-48 overflow-y-auto">
+              <div className="mt-2 flex-1 overflow-y-auto space-y-1 pr-1">
                 {conversations.map((conv) => (
                   <button
                     key={conv._id}
                     onClick={() => handleLoadConversation(conv._id)}
-                    className={`w-full text-left px-3 py-2 rounded-lg text-[12px] truncate transition-colors ${
+                    className={`w-full text-left px-3 py-2 rounded-lg text-[12.5px] truncate transition-colors cursor-pointer ${
                       activeConversationId === conv._id
                         ? 'bg-[#e9eef6] text-[#172033] font-semibold'
                         : 'text-[#68718a] hover:bg-[#f2f4f8]'
@@ -1094,44 +1186,30 @@ export default function App() {
           </section>
         </div>
 
-        {/* Database & User Badge */}
-        <div className="pt-4 border-t border-[#e1e6ee] mt-6 space-y-3">
-          <div
-            className={`flex items-center gap-2 px-2.5 py-1.5 rounded-xl border text-[11px] font-medium transition-colors ${
-              dbStatus.connected
-                ? 'bg-[#f1f5fb] border-[#dce5f1] text-[#526783]'
-                : 'bg-[#f6f3ed] border-[#ebe3d5] text-[#857149]'
-            }`}
-          >
-            <Database className="w-3.5 h-3.5 shrink-0" />
-            <div className="truncate flex-1">
-              <span className="block font-semibold">
-                {dbStatus.connected
-                  ? dbStatus.isAtlas
-                    ? 'MongoDB Atlas Connected'
-                    : 'MongoDB Connected'
-                  : 'MongoDB Offline'}
-              </span>
-              <span className="text-[9.5px] opacity-75 truncate block">
-                {dbStatus.connected ? `db: ${dbStatus.name || 'filespace'}` : 'Check .env / Atlas'}
-              </span>
+        {/* User Badge & Logout */}
+        <div className="pt-4 border-t border-[#e1e6ee] mt-4 shrink-0 flex items-center justify-between gap-2">
+          <div className="flex items-center gap-2 truncate">
+            <div className="w-7 h-7 shrink-0 rounded-full bg-[#e6eef9] text-[#42628b] font-bold text-xs flex items-center justify-center">
+              {currentUser.initials || 'U'}
             </div>
-            <span
-              className={`w-2 h-2 rounded-full shrink-0 ${
-                dbStatus.connected ? 'bg-[#4f7db8] animate-pulse' : 'bg-[#c28a3a]'
-              }`}
-            />
+            <div className="leading-tight truncate">
+              <p className="text-[12px] font-semibold text-slate-800 truncate">
+                {currentUser.name}
+              </p>
+              <p className="text-[10px] text-slate-400 truncate">
+                {currentUser.email || 'Personal workspace'}
+              </p>
+            </div>
           </div>
 
-          <div className="flex items-center gap-2">
-            <div className="w-7 h-7 rounded-full bg-[#e6eef9] text-[#42628b] font-bold text-xs flex items-center justify-center">
-              VK
-            </div>
-            <div className="leading-tight">
-              <p className="text-[12px] font-semibold text-slate-800">Vishali K</p>
-              <p className="text-[10px] text-slate-400">Personal workspace</p>
-            </div>
-          </div>
+          <button
+            type="button"
+            onClick={handleLogout}
+            title="Log out"
+            className="p-1.5 rounded-lg text-slate-400 hover:text-red-600 hover:bg-red-50 transition-colors shrink-0 cursor-pointer"
+          >
+            <LogOut className="w-4 h-4" />
+          </button>
         </div>
       </aside>
 
@@ -1139,38 +1217,15 @@ export default function App() {
       <main className="flex-1 h-full overflow-y-auto p-5 pt-7 md:p-9 md:pt-10 lg:p-10 flex flex-col justify-between bg-[#f3f5f9]">
         <div className="max-w-5xl w-full mx-auto flex-1 flex flex-col justify-start">
           {/* Header */}
-          <div className="flex flex-col md:flex-row md:items-center justify-between gap-3 mb-7">
-            <div>
-              <h2 className="text-[24px] md:text-[32px] font-bold text-[#172033] tracking-[-0.03em]">
-                {activeTab === 'chat' ? 'Your workspace' : 'File library'}
-              </h2>
-              <p className="text-[13px] text-[#788397] mt-1.5">
-                {activeTab === 'chat'
-                  ? 'Describe what you want to generate, attach or paste files if needed, and press Enter.'
-                  : `Manage and download all ${uploadedFiles.length} file(s) saved in MongoDB.`}
-              </p>
-            </div>
-
-            <div className="flex items-center gap-2 shrink-0">
-              <span
-                className={`inline-flex items-center gap-1.5 px-3 py-1 rounded-full text-[11px] font-semibold ${
-                  dbStatus.connected
-                    ? 'bg-[#edf4ff] text-[#526783] border border-[#d8e5f5]'
-                    : 'bg-[#fff4df] text-[#856d3d] border border-[#eedfb9]'
-                }`}
-              >
-                <span
-                  className={`w-1.5 h-1.5 rounded-full ${
-                    dbStatus.connected ? 'bg-[#4f7db8]' : 'bg-[#c28a3a]'
-                  }`}
-                />
-                {dbStatus.connected
-                  ? dbStatus.isAtlas
-                    ? 'MongoDB Atlas Active'
-                    : 'MongoDB Active'
-                  : 'MongoDB Not Connected'}
-              </span>
-            </div>
+          <div className="mb-7">
+            <h2 className="text-[24px] md:text-[32px] font-bold text-[#172033] tracking-[-0.03em]">
+              {activeTab === 'chat' ? 'Your workspace' : 'File library'}
+            </h2>
+            <p className="text-[13px] text-[#788397] mt-1.5">
+              {activeTab === 'chat'
+                ? 'Describe what you want to generate, attach or paste files if needed, and press Enter.'
+                : `Manage and download all ${uploadedFiles.length} saved file(s).`}
+            </p>
           </div>
 
           {/* Error Notification Alert Banner */}
@@ -1233,18 +1288,35 @@ export default function App() {
                             originalName: name,
                             extension: getFileExtension(name)
                           }));
+                    const isEditingThis = msg.role === 'user' && editingIndex === index;
 
                     return (
                       <div
                         key={index}
-                        className={`rounded-2xl p-4 md:p-6 ${
+                        className={`group rounded-2xl p-4 md:p-6 ${
                           msg.role === 'user'
-                            ? 'bg-[#172033] text-white ml-auto max-w-2xl shadow-sm'
+                            ? isEditingThis
+                              ? 'bg-[#172033] text-white ml-auto w-full max-w-2xl shadow-md ring-2 ring-[#4f7db8]/50'
+                              : 'bg-[#172033] text-white ml-auto max-w-2xl shadow-sm'
                             : 'bg-white border border-[#dce4ef] text-[#172033] mr-auto max-w-4xl shadow-[0_8px_24px_rgba(23,32,51,0.05)]'
                         }`}
                       >
-                        <div className="text-[10px] font-semibold uppercase tracking-wider opacity-60 mb-1.5">
-                          {msg.role === 'user' ? 'You' : 'FileSpace Agent'}
+                        <div className="flex items-center justify-between gap-3 mb-1.5">
+                          <span className="text-[10px] font-semibold uppercase tracking-wider opacity-60">
+                            {msg.role === 'user' ? 'You' : 'FileSpace Agent'}
+                          </span>
+
+                          {msg.role === 'user' && !isEditingThis && !isSubmitting && (
+                            <button
+                              type="button"
+                              onClick={() => startEditingMessage(index, msg.content)}
+                              title="Edit prompt and regenerate"
+                              className="inline-flex items-center gap-1 rounded-lg px-2 py-0.5 text-[11px] font-medium text-slate-300 opacity-75 hover:opacity-100 hover:bg-white/10 hover:text-white transition-all cursor-pointer"
+                            >
+                              <Pencil className="w-3 h-3" />
+                              <span>Edit</span>
+                            </button>
+                          )}
                         </div>
 
                         {/* ChatGPT-style Single-Line Collapsible Execution Dropdown */}
@@ -1279,9 +1351,45 @@ export default function App() {
                               </div>
                             )}
 
-                            <div className="text-[14px] leading-relaxed whitespace-pre-wrap">
-                              {msg.content}
-                            </div>
+                            {isEditingThis ? (
+                              <div className="space-y-2.5">
+                                <textarea
+                                  value={editingText}
+                                  onChange={(e) => setEditingText(e.target.value)}
+                                  onKeyDown={(e) => handleEditKeyDown(e, index)}
+                                  rows={3}
+                                  autoFocus
+                                  className="w-full resize-none rounded-xl bg-white/10 border border-white/20 px-3 py-2 text-[14px] leading-relaxed text-white placeholder:text-slate-400 focus:outline-none focus:border-[#8ab4f8]"
+                                />
+                                <div className="flex items-center justify-between gap-2">
+                                  <span className="text-[10.5px] text-slate-400">
+                                    Editing regenerates responses below this prompt
+                                  </span>
+                                  <div className="flex items-center gap-2">
+                                    <button
+                                      type="button"
+                                      onClick={cancelEditingMessage}
+                                      className="rounded-lg px-3 py-1.5 text-[11.5px] font-medium text-slate-300 hover:bg-white/10 hover:text-white transition-colors cursor-pointer"
+                                    >
+                                      Cancel
+                                    </button>
+                                    <button
+                                      type="button"
+                                      onClick={() => handleSubmitWorkflow(editingText, index)}
+                                      disabled={!editingText.trim()}
+                                      className="inline-flex items-center gap-1.5 rounded-lg bg-[#4f7db8] hover:bg-[#5e8cc7] disabled:opacity-45 px-3 py-1.5 text-[11.5px] font-semibold text-white transition-colors cursor-pointer"
+                                    >
+                                      <Send className="w-3 h-3" />
+                                      <span>Save &amp; Submit</span>
+                                    </button>
+                                  </div>
+                                </div>
+                              </div>
+                            ) : (
+                              <div className="text-[14px] leading-relaxed whitespace-pre-wrap">
+                                {msg.content}
+                              </div>
+                            )}
                           </div>
                         ) : (
                           <RichReportRenderer
@@ -1307,7 +1415,7 @@ export default function App() {
                               </div>
                             </div>
                             <a
-                              href={msg.workflowMeta.generatedPdf.downloadUrl}
+                              href={getAuthenticatedPdfUrl(msg.workflowMeta.generatedPdf.downloadUrl)}
                               download={msg.workflowMeta.generatedPdf.fileName}
                               target="_blank"
                               rel="noreferrer"
@@ -1350,7 +1458,7 @@ export default function App() {
                       ) : (
                         <div className="inline-flex items-center gap-2 text-[12px] text-[#526783]">
                           <Loader2 className="w-3.5 h-3.5 animate-spin text-[#4f7db8]" />
-                          <span>Starting task...</span>
+                          <span>Thinking...</span>
                         </div>
                       )}
                     </div>
@@ -1441,7 +1549,7 @@ export default function App() {
 
                   <button
                     type="button"
-                    onClick={handleSubmitWorkflow}
+                    onClick={() => handleSubmitWorkflow()}
                     disabled={!canSubmit}
                     title={
                       !promptText.trim()
@@ -1466,13 +1574,13 @@ export default function App() {
             </div>
           )}
 
-          {/* TAB CONTENT: LIBRARY (ALL FILES IN MONGODB) */}
+          {/* TAB CONTENT: LIBRARY */}
           {activeTab === 'library' && (
             <div className="space-y-4">
               <div className="flex items-center justify-between gap-3">
                 <input
                   type="text"
-                  placeholder="Search saved files in MongoDB..."
+                  placeholder="Search saved files..."
                   value={searchQuery}
                   onChange={(e) => setSearchQuery(e.target.value)}
                   className="flex-1 px-4 py-3 text-[13px] bg-white border border-[#d8e0ea] rounded-xl focus:outline-none focus:ring-2 focus:ring-[#4f7db8]/10 focus:border-[#7e9bc1]"
@@ -1521,6 +1629,7 @@ export default function App() {
                             </p>
                             <p className="text-[11px] text-slate-400">
                               {file.size} · Uploaded {file.date}
+                              {file.indexedChunks > 0 && ` · ${file.indexedChunks} RAG chunks`}
                             </p>
                           </div>
                         </div>
@@ -1537,7 +1646,7 @@ export default function App() {
                           <button
                             onClick={() => handleDeleteFile(file.id, file.name)}
                             className="p-1.5 text-slate-400 hover:text-red-500 transition-colors rounded-lg hover:bg-red-50"
-                            title="Delete from MongoDB"
+                            title="Delete file"
                           >
                             <Trash2 className="w-3.5 h-3.5" />
                           </button>

@@ -26,3 +26,13 @@ class ChatRequest(BaseModel):
     prompt: str
     conversationId: Optional[str] = None
     fileIds: List[str] = []
+    editMessageIndex: Optional[int] = None
+
+class SignupRequest(BaseModel):
+    name: str
+    email: str
+    password: str
+
+class LoginRequest(BaseModel):
+    email: str
+    password: str

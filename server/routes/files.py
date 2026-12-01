@@ -5,11 +5,13 @@ import random
 import asyncio
 from datetime import datetime
 from bson import ObjectId, Binary
-from fastapi import APIRouter, UploadFile, File, HTTPException
+from fastapi import APIRouter, UploadFile, File, HTTPException, Depends, Header, Query
 from fastapi.responses import Response, FileResponse
+import jwt
 from ..db import get_db
 from ..services.extractor import extract_document
 from ..services.rag import index_document_chunks
+from .auth import get_current_user_id, JWT_SECRET, JWT_ALGORITHM
 
 router = APIRouter(prefix="/api/files", tags=["files"])
 
@@ -59,11 +61,33 @@ def format_file_doc(doc: dict) -> dict:
         "date": formatted_date
     }
 
+def _resolve_download_user_id(authorization: str = Header(default=""), token: str = Query(default="")) -> str:
+    raw_token = ""
+    if authorization.startswith("Bearer "):
+        raw_token = authorization.split(" ", 1)[1].strip()
+    elif token:
+        raw_token = token.strip()
+
+    if not raw_token:
+        raise HTTPException(status_code=401, detail="Authentication required.")
+
+    try:
+        payload = jwt.decode(raw_token, JWT_SECRET, algorithms=[JWT_ALGORITHM])
+        user_id = payload.get("sub")
+        if not user_id:
+            raise HTTPException(status_code=401, detail="Invalid token.")
+        return user_id
+    except Exception:
+        raise HTTPException(status_code=401, detail="Invalid or expired token.")
+
 @router.get("/")
-def get_all_files():
+def get_all_files(user_id: str = Depends(get_current_user_id)):
     try:
         db = get_db()
-        cursor = db.files.find({}, {"data": 0, "extractedText": 0, "pages": 0}).sort("createdAt", -1)
+        cursor = db.files.find(
+            {"userId": user_id},
+            {"data": 0, "extractedText": 0, "pages": 0}
+        ).sort("createdAt", -1)
         files = [format_file_doc(doc) for doc in cursor]
         return {
             "success": True,
@@ -79,7 +103,10 @@ def get_all_files():
         }
 
 @router.post("/upload", status_code=201)
-async def upload_files(files: list[UploadFile] = File(...)):
+async def upload_files(
+    files: list[UploadFile] = File(...),
+    user_id: str = Depends(get_current_user_id)
+):
     db = get_db()
     if not files:
         raise HTTPException(status_code=400, detail="No files provided for upload.")
@@ -109,7 +136,6 @@ async def upload_files(files: list[UploadFile] = File(...)):
         except Exception as e:
             print(f"Could not save disk copy: {e}")
 
-        # Text extraction
         try:
             extracted = await asyncio.to_thread(extract_document, content, filename, ext)
             extraction_data = {
@@ -129,15 +155,15 @@ async def upload_files(files: list[UploadFile] = File(...)):
             }
 
         now = datetime.utcnow()
-        # Save to MongoDB
         record = {
+            "userId": user_id,
             "originalName": filename,
             "storedName": safe_stored_name,
             "extension": ext,
             "mimeType": uploaded_file.content_type or "application/octet-stream",
             "size": file_size,
             "formattedSize": format_file_size(file_size),
-            "data": Binary(content) if file_size < 15 * 1024 * 1024 else None,  # Keep under BSON limit
+            "data": Binary(content) if file_size < 15 * 1024 * 1024 else None,
             "filePath": disk_path,
             "status": "Ready for Agent",
             "indexedChunks": 0,
@@ -149,13 +175,16 @@ async def upload_files(files: list[UploadFile] = File(...)):
         result = db.files.insert_one(record)
         record["_id"] = result.inserted_id
 
-        # Index chunks & embeddings into db.document_chunks for RAG retrieval
         try:
             chunk_count = await asyncio.to_thread(index_document_chunks, db, record)
             record["indexedChunks"] = chunk_count
             db.files.update_one(
                 {"_id": record["_id"]},
                 {"$set": {"indexedChunks": chunk_count}}
+            )
+            db.document_chunks.update_many(
+                {"fileId": record["_id"]},
+                {"$set": {"userId": user_id}}
             )
         except Exception as rag_err:
             print(f"[RAG Indexing Warning] Could not index {filename}: {rag_err}")
@@ -169,25 +198,27 @@ async def upload_files(files: list[UploadFile] = File(...)):
     }
 
 @router.get("/{file_id}/extracted")
-def get_extracted_content(file_id: str):
+def get_extracted_content(file_id: str, user_id: str = Depends(get_current_user_id)):
     db = get_db()
     try:
         doc = db.files.find_one(
-            {"_id": ObjectId(file_id)},
+            {"_id": ObjectId(file_id), "userId": user_id},
             {"originalName": 1, "extension": 1, "pageCount": 1, "indexedChunks": 1, "extractionStatus": 1, "extractionError": 1, "pages": 1, "extractedText": 1}
         )
         if not doc:
             raise HTTPException(status_code=404, detail="File not found")
         doc["_id"] = str(doc["_id"])
         return {"success": True, "file": doc}
+    except HTTPException:
+        raise
     except Exception as e:
         raise HTTPException(status_code=500, detail=str(e))
 
 @router.get("/{file_id}/download")
-def download_file(file_id: str):
+def download_file(file_id: str, user_id: str = Depends(_resolve_download_user_id)):
     db = get_db()
     try:
-        doc = db.files.find_one({"_id": ObjectId(file_id)})
+        doc = db.files.find_one({"_id": ObjectId(file_id), "userId": user_id})
         if not doc:
             raise HTTPException(status_code=404, detail="File not found")
 
@@ -208,15 +239,17 @@ def download_file(file_id: str):
             )
         else:
             raise HTTPException(status_code=404, detail="File content not found.")
+    except HTTPException:
+        raise
     except Exception as e:
         raise HTTPException(status_code=500, detail=str(e))
 
 @router.delete("/{file_id}")
-def delete_file(file_id: str):
+def delete_file(file_id: str, user_id: str = Depends(get_current_user_id)):
     db = get_db()
     try:
         oid = ObjectId(file_id)
-        doc = db.files.find_one({"_id": oid})
+        doc = db.files.find_one({"_id": oid, "userId": user_id})
         if not doc:
             raise HTTPException(status_code=404, detail="File not found")
 
@@ -226,20 +259,23 @@ def delete_file(file_id: str):
             except Exception:
                 pass
 
-        db.files.delete_one({"_id": oid})
+        db.files.delete_one({"_id": oid, "userId": user_id})
         db.document_chunks.delete_many({"fileId": oid})
         return {
             "success": True,
             "message": f"File '{doc.get('originalName')}' and its indexed RAG chunks deleted from MongoDB."
         }
+    except HTTPException:
+        raise
     except Exception as e:
         raise HTTPException(status_code=500, detail=str(e))
 
 @router.delete("/")
-def clear_all_files():
+def clear_all_files(user_id: str = Depends(get_current_user_id)):
     db = get_db()
     try:
-        docs = db.files.find({})
+        docs = list(db.files.find({"userId": user_id}))
+        file_ids = [doc["_id"] for doc in docs]
         for doc in docs:
             if doc.get("filePath") and os.path.exists(doc["filePath"]):
                 try:
@@ -247,8 +283,9 @@ def clear_all_files():
                 except Exception:
                     pass
 
-        db.files.delete_many({})
-        db.document_chunks.delete_many({})
+        db.files.delete_many({"userId": user_id})
+        if file_ids:
+            db.document_chunks.delete_many({"fileId": {"$in": file_ids}})
         return {
             "success": True,
             "message": "All files and indexed RAG chunks cleared from MongoDB."
