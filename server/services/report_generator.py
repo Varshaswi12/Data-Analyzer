@@ -18,6 +18,7 @@ from reportlab.platypus import (
     Image as RLImage,
     Table,
     TableStyle,
+    HRFlowable,
 )
 from reportlab.lib.units import inch
 
@@ -106,6 +107,7 @@ def generate_chart_images(charts: List[Dict[str, Any]]) -> List[Dict[str, Any]]:
 def _sanitize_xml(text: str) -> str:
     text = text.replace("&", "&amp;").replace("<", "&lt;").replace(">", "&gt;")
     text = re.sub(r"\*\*(.+?)\*\*", r"<b>\1</b>", text)
+    text = re.sub(r"\*(.+?)\*", r"<i>\1</i>", text)
     return text
 
 
@@ -169,6 +171,7 @@ def build_pdf_report(
         "ReportTitle",
         parent=styles["Heading1"],
         fontSize=17,
+        leading=21,
         textColor=colors.HexColor("#172033"),
         spaceAfter=6,
     )
@@ -183,9 +186,19 @@ def build_pdf_report(
         "SectionH2",
         parent=styles["Heading2"],
         fontSize=12.5,
-        textColor=colors.HexColor("#1e293b"),
+        leading=16,
+        textColor=colors.HexColor("#172033"),
         spaceBefore=12,
         spaceAfter=5,
+    )
+    h3_style = ParagraphStyle(
+        "SectionH3",
+        parent=styles["Heading3"],
+        fontSize=11,
+        leading=14.5,
+        textColor=colors.HexColor("#1e293b"),
+        spaceBefore=9,
+        spaceAfter=4,
     )
     body_style = ParagraphStyle(
         "ReportBody",
@@ -194,6 +207,17 @@ def build_pdf_report(
         leading=14.5,
         textColor=colors.HexColor("#1e293b"),
         spaceAfter=6,
+    )
+    quote_style = ParagraphStyle(
+        "ReportQuote",
+        parent=body_style,
+        leftIndent=14,
+        rightIndent=10,
+        backColor=colors.HexColor("#f1f5f9"),
+        borderPadding=8,
+        textColor=colors.HexColor("#0f172a"),
+        spaceBefore=4,
+        spaceAfter=8,
     )
     bullet_style = ParagraphStyle(
         "ReportBullet",
@@ -235,7 +259,6 @@ def build_pdf_report(
     while idx < len(lines):
         stripped = lines[idx].strip()
 
-        # Check for inline [[CHART:chart_id]] anchor
         chart_match = re.match(r"^\[\[CHART:([^\]]+)\]\]$", stripped)
         if chart_match:
             cid = chart_match.group(1).strip()
@@ -245,7 +268,6 @@ def build_pdf_report(
             idx += 1
             continue
 
-        # Check for Markdown table block
         if stripped.startswith("|"):
             tbl_lines = []
             while idx < len(lines) and lines[idx].strip().startswith("|"):
@@ -258,12 +280,29 @@ def build_pdf_report(
                 story.append(Spacer(1, 8))
             continue
 
+        if stripped.startswith("> "):
+            quote_lines = []
+            while idx < len(lines) and lines[idx].strip().startswith("> "):
+                quote_lines.append(lines[idx].strip()[2:])
+                idx += 1
+            story.append(Paragraph(_sanitize_xml(" ".join(quote_lines)), quote_style))
+            continue
+
+        if stripped in ("---", "***", "___"):
+            story.append(Spacer(1, 4))
+            story.append(HRFlowable(width="100%", thickness=0.6, color=colors.HexColor("#cbd5e1")))
+            story.append(Spacer(1, 6))
+            idx += 1
+            continue
+
         if not stripped:
             story.append(Spacer(1, 4))
             idx += 1
             continue
 
-        if stripped.startswith("### "):
+        if stripped.startswith("#### "):
+            story.append(Paragraph(_sanitize_xml(stripped[5:]), h3_style))
+        elif stripped.startswith("### "):
             story.append(Paragraph(_sanitize_xml(stripped[4:]), h2_style))
         elif stripped.startswith("## "):
             story.append(Paragraph(_sanitize_xml(stripped[3:]), h2_style))
@@ -271,12 +310,13 @@ def build_pdf_report(
             story.append(Paragraph(_sanitize_xml(stripped[2:]), title_style))
         elif stripped.startswith("- ") or stripped.startswith("* "):
             story.append(Paragraph("• " + _sanitize_xml(stripped[2:]), bullet_style))
+        elif re.match(r"^\d+\.\s+", stripped):
+            story.append(Paragraph(_sanitize_xml(stripped), bullet_style))
         else:
             story.append(Paragraph(_sanitize_xml(stripped), body_style))
 
         idx += 1
 
-    # Fallback only if any chart wasn't anchored in text
     for ch in enriched_charts:
         if ch.get("id") not in rendered_chart_ids:
             append_chart_flowables(ch)

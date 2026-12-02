@@ -187,7 +187,8 @@ def _should_use_workspace_pipeline(prompt: str, has_attached_files: bool, conv_h
     workspace_intent = bool(re.search(
         r"\b(file|files|document|documents|doc|docx|pdf|csv|xlsx|excel|notebook|ipynb|resume|cv|"
         r"dataset|data|report|chart|graph|plot|visuali[sz]e|summari[sz]e|summary|library|uploaded|"
-        r"extract|analyze|analyse|model|train|predict|forecast|table|page|section|according to|based on)\b",
+        r"extract|analyze|analyse|model|train|predict|forecast|table|page|section|according to|based on|"
+        r"abstract|research|article|paper|manuscript|review|critique|literature)\b",
         p,
     ))
     if workspace_intent:
@@ -202,40 +203,105 @@ def _should_use_workspace_pipeline(prompt: str, has_attached_files: bool, conv_h
 def _classify_prompt_mode(prompt: str) -> dict:
     p = prompt.lower().strip()
 
+    explicit_pdf = bool(re.search(r"\b(pdf|downloadable|export\s+pdf|save\s+as\s+pdf)\b", p))
     wants_visuals = bool(re.search(
         r"\b(visuali[sz]ations?|visuals?|charts?|graphs?|plots?|heatmap|histogram|dashboard|eda|exploratory)\b", p
     ))
     wants_ml = bool(re.search(
-        r"\b(train|model|machine learning|ml|automl|random forest|regression|classif|feature importance|accuracy|r2|rmse)\b", p
-    ))
-    wants_pdf = bool(re.search(
-        r"\b(pdf|downloadable|document|export|full report|executive report|detailed report|comprehensive report|generate report|generate a report)\b", p
-    ))
-    is_summary = bool(re.search(
-        r"\b(summari[sz]e|summary|overview|tl;?dr|brief|highlights|key takeaways|gist)\b", p
+        r"\b(train|machine learning|automl|random forest|regression|classif|feature importance|accuracy|r2|rmse)\b", p
     ))
 
-    if wants_visuals or wants_ml or wants_pdf:
+    # 1. Abstract request
+    if re.search(r"\b(write|generate|draft|create|give)?\s*(an?\s+)?abstract\b", p):
         return {
-            "mode": "visual_report",
+            "mode": "abstract",
+            "include_visuals": False,
+            "run_automl": False,
+            "generate_pdf": explicit_pdf,
+            "run_rag": True,
+            "step_extract": "Inspecting source material for core problem, method & results",
+            "step_rag": "Retrieving key sections & quantitative findings",
+            "step_agent": "Drafting & polishing publication-grade abstract",
+        }
+
+    # 2. Research article / paper review & critique
+    if re.search(
+        r"\b(research\s+(article|paper)|this\s+(article|paper)|the\s+(article|paper)|literature\s+review|critique|peer\s+review)\b",
+        p,
+    ) and re.search(r"\b(analy[sz]e|summari[sz]e|summary|review|critique|evaluate|break\s*down|explain)\b", p):
+        return {
+            "mode": "paper_review",
+            "include_visuals": wants_visuals,
+            "run_automl": False,
+            "generate_pdf": explicit_pdf,
+            "run_rag": True,
+            "step_extract": "Parsing article sections, methodology & reported metrics",
+            "step_rag": "Cross-checking claims, baselines & results across passages",
+            "step_agent": "Synthesizing structured paper review, strengths & limitations",
+        }
+
+    # 3. Writing a new research article / manuscript
+    if re.search(r"\b(write|draft|generate|compose|prepare)\s+(a\s+|an\s+|full\s+|complete\s+)?(research\s+(article|paper)|manuscript)\b", p):
+        return {
+            "mode": "research_article",
             "include_visuals": True,
             "run_automl": True,
             "generate_pdf": True,
+            "run_rag": True,
+            "step_extract": "Gathering source evidence, datasets & structural references",
+            "step_rag": "Retrieving supporting evidence across workspace documents",
+            "step_agent": "Authoring structured research article (Abstract to Conclusion)",
         }
 
-    if is_summary:
+    # 4. Complete / deep data analysis & visualization report
+    if (
+        wants_visuals
+        or wants_ml
+        or re.search(
+            r"\b(complete|full|deep|detailed|comprehensive|thorough|in-depth)\s+(data\s+)?(analysis|analytics|report|breakdown|audit|study)\b",
+            p,
+        )
+        or re.search(r"\b(data\s+analysis|analyze\s+(the\s+|this\s+)?data|analyse\s+(the\s+|this\s+)?data)\b", p)
+    ):
         return {
-            "mode": "summary_only",
+            "mode": "data_analysis",
+            "include_visuals": True,
+            "run_automl": True,
+            "generate_pdf": True,
+            "run_rag": True,
+            "step_extract": "Loading files & auditing schema / document structure",
+            "step_rag": "Retrieving relevant context passages across documents",
+            "step_agent": "Synthesizing statistical insights, visuals & executive report",
+        }
+
+    # 5. Casual / quick overview report ("what's inside", "normal report", "summary")
+    if re.search(
+        r"\b(what\s+is\s+inside|whats\s+inside|what's\s+inside|inside\s+(it|this|the\s+file)|"
+        r"normal\s+report|casual\s+report|quick\s+report|brief\s+report|report|"
+        r"summari[sz]e|summary|overview|tl;?dr|brief|highlights|key\s+takeaways|gist)\b",
+        p,
+    ):
+        return {
+            "mode": "casual_report",
             "include_visuals": False,
             "run_automl": False,
-            "generate_pdf": False,
+            "generate_pdf": explicit_pdf,
+            "run_rag": False,
+            "step_extract": "Inspecting file contents, structure & key figures",
+            "step_rag": "Checking supporting passages",
+            "step_agent": "Drafting clear, plain-English overview report",
         }
 
+    # 6. Direct Q&A
     return {
         "mode": "quick_qa",
         "include_visuals": False,
         "run_automl": False,
-        "generate_pdf": False,
+        "generate_pdf": explicit_pdf,
+        "run_rag": True,
+        "step_extract": "Loading conversation memory & source files",
+        "step_rag": "Searching indexed passages for exact answer",
+        "step_agent": "Formulating grounded answer & citations",
     }
 
 
@@ -358,6 +424,7 @@ async def stream_chat_with_agent(
                     ml_context=None,
                     prediction_result=None,
                     response_mode="quick_qa",
+                    generate_pdf=False,
                 )
 
                 total_seconds = round(time.perf_counter() - workflow_start, 2)
@@ -419,7 +486,7 @@ async def stream_chat_with_agent(
                 return
 
             # =========================================================================
-            # FULL WORKSPACE / DOCUMENT / RAG / AUTOML PIPELINE
+            # ADAPTIVE WORKSPACE / REPORT / RESEARCH PIPELINE
             # =========================================================================
             intent_cfg = _classify_prompt_mode(prompt)
 
@@ -427,7 +494,7 @@ async def stream_chat_with_agent(
             t0 = time.perf_counter()
             current_step = {
                 "stepId": "extract",
-                "label": "Loading conversation memory & extracting source files",
+                "label": intent_cfg["step_extract"],
                 "start": t0,
             }
             yield sse_event({
@@ -463,7 +530,7 @@ async def stream_chat_with_agent(
             step1_dur = round(time.perf_counter() - t0, 2)
             step1_info = {
                 "stepId": "extract",
-                "label": f"Loaded memory & extracted {len(files)} file(s)",
+                "label": f"Inspected & extracted {len(files)} source file(s)",
                 "duration": step1_dur,
                 "status": "done",
             }
@@ -474,7 +541,7 @@ async def stream_chat_with_agent(
                 "elapsed": round(time.perf_counter() - workflow_start, 2),
             })
 
-            # --- STEP 1.5: Hybrid RAG Retrieval (User-Scoped) ---
+            # --- STEP 1.5: Hybrid RAG Retrieval ---
             user_non_tabular_docs = list(db.files.find(
                 {"userId": user_id, "extension": {"$nin": list(TABULAR_EXTS)}},
                 {"_id": 1}
@@ -488,9 +555,9 @@ async def stream_chat_with_agent(
             )
 
             should_run_rag = (
-                intent_cfg["mode"] != "summary_only"
+                intent_cfg["run_rag"]
                 and len(user_non_tabular_ids) > 0
-                and (not effective_file_ids or non_tabular_chars > 10000)
+                and (not effective_file_ids or non_tabular_chars > 12000)
             )
 
             agent_files = files
@@ -500,7 +567,7 @@ async def stream_chat_with_agent(
                 t_rag = time.perf_counter()
                 current_step = {
                     "stepId": "rag",
-                    "label": "Searching indexed document chunks via hybrid RAG",
+                    "label": intent_cfg["step_rag"],
                     "start": t_rag,
                 }
                 yield sse_event({
@@ -516,8 +583,8 @@ async def stream_chat_with_agent(
                     db,
                     prompt,
                     target_rag_ids,
-                    8,
-                    4,
+                    10,
+                    5,
                 )
 
                 retrieved_chunks = rag_res.get("chunks", [])
@@ -534,8 +601,8 @@ async def stream_chat_with_agent(
                 rag_step_info = {
                     "stepId": "rag",
                     "label": (
-                        f"Retrieved {len(retrieved_chunks)} passage(s) from "
-                        f"{rag_res.get('totalSearched', 0)} chunks across {rag_res.get('uniqueFiles', 0)} file(s)"
+                        f"Retrieved {len(retrieved_chunks)} passage(s) across "
+                        f"{rag_res.get('uniqueFiles', 0)} file(s)"
                     ),
                     "duration": rag_dur,
                     "status": "done",
@@ -598,7 +665,7 @@ async def stream_chat_with_agent(
                 t_ml = time.perf_counter()
                 current_step = {
                     "stepId": "automl",
-                    "label": "Cleaning data, running EDA & training AutoML models",
+                    "label": "Auditing data quality, running EDA & benchmarking AutoML models",
                     "start": t_ml,
                 }
                 yield sse_event({
@@ -613,11 +680,11 @@ async def stream_chat_with_agent(
                 )
                 if ml_context and ml_context.get("modelTrained"):
                     ml_label = (
-                        f"Cleaned data, completed EDA & trained {ml_context['bestModel']} "
+                        f"Audited data, ran EDA & trained {ml_context['bestModel']} "
                         f"(target: {ml_context['targetColumn']})"
                     )
                 else:
-                    ml_label = "Completed data cleaning & exploratory data analysis (EDA)"
+                    ml_label = "Completed data quality audit & exploratory data analysis (EDA)"
 
                 ml_dur = round(time.perf_counter() - t_ml, 2)
                 ml_step_info = {
@@ -635,16 +702,9 @@ async def stream_chat_with_agent(
 
             # --- STEP 3: AI Agent Synthesis ---
             t1 = time.perf_counter()
-            step3_start_label = (
-                "Generating concise summary from document data"
-                if intent_cfg["mode"] == "summary_only"
-                else "Synthesizing insights, visualizations & executive report"
-                if intent_cfg["include_visuals"]
-                else "Analyzing retrieved passages & formulating answer"
-            )
             current_step = {
                 "stepId": "agent",
-                "label": step3_start_label,
+                "label": intent_cfg["step_agent"],
                 "start": t1,
             }
             yield sse_event({
@@ -663,17 +723,22 @@ async def stream_chat_with_agent(
                 ml_context=ml_context,
                 prediction_result=prediction_result,
                 response_mode=intent_cfg["mode"],
+                generate_pdf=intent_cfg["generate_pdf"],
             )
 
             step2_dur = round(time.perf_counter() - t1, 2)
             models_tag = ", ".join(agent_output.get("modelsUsed", [])) or "LLM"
+            done_labels = {
+                "casual_report": f"Compiled overview report ({models_tag})",
+                "abstract": f"Drafted publication-grade abstract ({models_tag})",
+                "paper_review": f"Completed research paper analysis & review ({models_tag})",
+                "research_article": f"Authored structured research article ({models_tag})",
+                "data_analysis": f"Synthesized data analysis & executive report ({models_tag})",
+                "quick_qa": f"Synthesized grounded answer ({models_tag})",
+            }
             step2_info = {
                 "stepId": "agent",
-                "label": (
-                    f"Generated document summary ({models_tag})"
-                    if intent_cfg["mode"] == "summary_only"
-                    else f"Synthesized grounded answer & citations ({models_tag})"
-                ),
+                "label": done_labels.get(intent_cfg["mode"], f"Completed synthesis ({models_tag})"),
                 "duration": step2_dur,
                 "status": "done",
             }
@@ -693,7 +758,7 @@ async def stream_chat_with_agent(
                 t2 = time.perf_counter()
                 current_step = {
                     "stepId": "charts",
-                    "label": f"Rendering {len(raw_charts)} domain visualization(s)",
+                    "label": f"Rendering {len(raw_charts)} data visualization(s)",
                     "start": t2,
                 }
                 yield sse_event({
@@ -734,7 +799,7 @@ async def stream_chat_with_agent(
                 t3 = time.perf_counter()
                 current_step = {
                     "stepId": "pdf",
-                    "label": "Compiling downloadable executive PDF report",
+                    "label": "Formatting & compiling downloadable PDF document",
                     "start": t3,
                 }
                 yield sse_event({
@@ -746,7 +811,7 @@ async def stream_chat_with_agent(
 
                 generated_pdf = await asyncio.to_thread(
                     build_pdf_report,
-                    title=agent_output.get("goal") or "Data Analysis & ML Report",
+                    title=agent_output.get("goal") or "FileSpace Report",
                     markdown_text=agent_output["response"],
                     enriched_charts=all_enriched_charts,
                     citations=merged_citations,
@@ -764,7 +829,7 @@ async def stream_chat_with_agent(
                 step4_dur = round(time.perf_counter() - t3, 2)
                 step4_info = {
                     "stepId": "pdf",
-                    "label": f"Built downloadable PDF ({generated_pdf['fileName']})",
+                    "label": f"Compiled downloadable PDF ({generated_pdf['fileName']})",
                     "duration": step4_dur,
                     "status": "done",
                 }

@@ -206,7 +206,7 @@ def _extract_json_object(raw_text: str) -> Dict[str, Any]:
         raise
 
 
-def build_document_context(files: List[Dict[str, Any]], max_chars_per_file: int = 24000) -> str:
+def build_document_context(files: List[Dict[str, Any]], max_chars_per_file: int = 28000) -> str:
     if not files:
         return "NO FILES AVAILABLE IN WORKSPACE."
 
@@ -258,6 +258,109 @@ def _ensure_inline_chart_anchors(markdown_text: str, all_charts: List[Dict[str, 
     return text
 
 
+def _get_mode_instructions(response_mode: str, generate_pdf: bool = False) -> str:
+    if response_mode == "casual_report":
+        return """ACTIVE MODE: CASUAL / PRACTICAL OVERVIEW REPORT ("What's inside this?")
+Think like a smart colleague skimming the file and briefing someone clearly in plain English.
+- DO NOT generate charts (`"charts"` MUST be `[]`) and DO NOT include `[[CHART:...]]` tags.
+- DO NOT run heavy academic jargon or dump raw table rows.
+- Structure cleanly using these exact Markdown sections:
+  ### At a Glance
+  2–3 plain-English sentences explaining what this file/dataset is, its scope (size, date range, or sections), and its main purpose.
+  ### What's Inside
+  4–6 scannable bullet points with **bold lead-ins** highlighting the main contents, categories, or standout numbers directly from the source.
+  ### Notable Details & Missing Pieces
+  2–3 concise bullets noting anything unusual, incomplete, or worth paying attention to.
+- Set `"export_format": "none"`."""
+
+    if response_mode == "abstract":
+        return """ACTIVE MODE: ACADEMIC / TECHNICAL ABSTRACT
+Think like a meticulous researcher writing a publication-ready abstract.
+- DO NOT generate charts (`"charts"` MUST be `[]`) and DO NOT include `[[CHART:...]]` tags.
+- Write a single, tightly structured, self-contained **Abstract** (150–250 words) followed by **Keywords** (4–6 comma-separated terms).
+- Structure the narrative flow seamlessly across:
+  1. **Background & Objective:** What problem or question is addressed and why it matters.
+  2. **Methods / Data:** Exact dataset, sample size, model, or analytical approach found in the source (never invent figures).
+  3. **Key Results:** Exact quantitative findings, metrics, or outcomes reported in the source.
+  4. **Conclusion / Significance:** What the findings imply in practice or research.
+- Format cleanly:
+  ### Abstract
+  > [150–250 word cohesive, publication-grade abstract paragraph with exact grounded figures]
+  
+  **Keywords:** term 1, term 2, term 3, term 4
+- Set `"export_format": "none"`."""
+
+    if response_mode == "paper_review":
+        return """ACTIVE MODE: RESEARCH ARTICLE ANALYSIS & STRUCTURED SUMMARY
+Think like an experienced peer reviewer and research analyst reading a paper carefully and writing a balanced, accurate synthesis.
+- DO NOT invent metrics, datasets, baselines, or claims not present in the source text. If a detail (e.g., sample size or hyperparameter) is not stated in the document, explicitly note *"Not reported in the source text."*
+- Only generate charts if the source contains explicit comparative numerical results worth plotting; otherwise keep `"charts": []`.
+- Structure cleanly using these exact Markdown sections:
+  ### Paper Snapshot
+  A compact 2-column Markdown table (`| Attribute | Details |`) covering **Title / Topic**, **Core Objective**, **Dataset / Study Scope**, **Methodology / Architecture**, and **Primary Reported Outcome**.
+  ### Core Contributions & Findings
+  4–6 clear bullets summarizing what the authors actually built, tested, and found—citing exact numbers, sections, or pages.
+  ### Methodology & Evidence Check
+  A short, clear explanation of how the study was conducted, what baselines or evaluation metrics were used, and how solid the empirical support is.
+  ### Strengths & Limitations
+  - **Strengths:** 2–3 concrete positives grounded in the paper.
+  - **Limitations & Open Questions:** 2–3 objective methodological gaps, assumptions, or missing evaluations.
+  ### Bottom-Line Takeaway
+  2 sentences summarizing who benefits from this work and its main practical or scientific value.
+- Set `"export_format": "pdf"` ONLY if PDF export was requested; otherwise `"none"`."""
+
+    if response_mode == "research_article":
+        return """ACTIVE MODE: FULL STRUCTURED RESEARCH ARTICLE
+Think like a rigorous academic author drafting a well-organized, publication-quality research article grounded strictly in the provided source data/documents and established domain principles.
+- NEVER fabricate fake citations, fake author names, or invented experimental numbers. Ground every empirical figure in the provided `SOURCE DOCUMENTS` and `AUTOML` outputs; clearly distinguish empirical findings from theoretical framing.
+- If numerical data is available in the sources, generate 1–2 clean supporting charts (`chart_1`, etc.) and embed their `[[CHART:chart_1]]` anchors inside the **Results & Analysis** section.
+- Structure cleanly using these exact Markdown sections:
+  ## [Clear, Specific Academic Title]
+  ### Abstract
+  > A cohesive 150–220 word summary of background, methodology, empirical results, and conclusions.
+  
+  **Keywords:** 4–6 relevant keywords
+  ### 1. Introduction & Problem Statement
+  Motivation, context, gap being addressed, and clear research objectives.
+  ### 2. Data & Methodology
+  Data sources, preprocessing/cleaning steps, analytical framework, evaluation metrics, and experimental setup.
+  ### 3. Results & Quantitative Analysis
+  Detailed findings supported by clean Markdown comparison tables and inline `[[CHART:...]]` visualizations with 2–3 sentences interpreting each chart.
+  ### 4. Discussion, Limitations & Practical Implications
+  Interpretation of what the results mean, key caveats/limitations of the data or method, and actionable implications.
+  ### 5. Conclusion & Future Work
+  Concise synthesis of contributions and concrete next steps.
+- Set `"export_format": "pdf"`."""
+
+    if response_mode == "data_analysis":
+        return """ACTIVE MODE: COMPLETE HUMAN-GRADE DATA ANALYSIS & VISUALIZATION REPORT
+Think like a senior data analyst / data scientist sitting down with a dataset, auditing its quality first, verifying exact numbers, separating observed facts from hypotheses, and presenting clear decisions.
+- Ground EVERY number, percentage, correlation, and model score in the `AUTOML & PYTHON DATA CLEANING / EDA EXECUTION RESULTS` and `SOURCE DOCUMENTS`. Never guess or round inaccurately.
+- Structure cleanly using these exact Markdown sections:
+  ### 1. Executive Summary
+  > A 3–4 sentence high-impact synthesis answering "What is the big picture, what drives it, and what should we do?"
+  ### 2. Data Scope & Quality Audit
+  Summarize row/column counts, feature types, missing values handled, duplicates/outliers treated (referencing `cleaningLogs`), and any data caveats that affect interpretation.
+  ### 3. Exploratory Data Analysis (EDA) & Key Patterns
+  Present verified summary statistics and segment breakdowns in a clean Markdown table. Embed `[[CHART:ml_corr_heatmap]]` (if available) and domain-specific charts (`[[CHART:chart_1]]`, `[[CHART:chart_2]]`) inline right under the paragraphs analyzing those trends, followed by 2–3 sentences explaining what each chart reveals.
+  ### 4. Predictive Modeling & Feature Drivers
+  If AutoML ran, include a clean **Model Comparison Leaderboard** Markdown table, identify the winning model and why it outperformed others, and embed `[[CHART:ml_feature_importance]]` and `[[CHART:ml_actual_vs_pred]]` inline with plain-English interpretation. (If the dataset had no suitable supervised target, explain the statistical/unsupervised patterns instead.)
+  ### 5. Observed Facts vs. Analytical Hypotheses
+  - **Verified Facts (Directly in Data):** 3–4 bullet points of indisputable quantitative findings.
+  - **Hypotheses & Risks to Watch:** 2–3 careful interpretations or potential confounders.
+  ### 6. Actionable Recommendations
+  3–4 concrete, prioritized next steps tied directly to the findings (who should do what and expected impact).
+- NEVER dump all charts at the bottom; place every `[[CHART:...]]` anchor inline inside its matching section.
+- Set `"export_format": "pdf"`."""
+
+    # Default: quick_qa
+    return """ACTIVE MODE: DIRECT QUESTION & ANSWER (CONCISE, ACCURATE, GROUNDED)
+- Answer the user's specific question directly, clearly, and accurately (2–6 sentences or a compact Markdown table).
+- Ground every claim in the provided source documents or `LIVE MODEL PREDICTION RESULT`. If the source does not contain the answer, say so clearly instead of guessing.
+- Only include a chart if the user explicitly asked for one (`"charts": []` otherwise).
+- Set `"export_format": "none"`."""
+
+
 def run_document_agent(
     prompt: str,
     files: List[Dict[str, Any]],
@@ -265,7 +368,8 @@ def run_document_agent(
     previous_report: Optional[Dict[str, Any]] = None,
     ml_context: Optional[Dict[str, Any]] = None,
     prediction_result: Optional[Dict[str, Any]] = None,
-    response_mode: str = "summary_only",
+    response_mode: str = "casual_report",
+    generate_pdf: bool = False,
 ) -> Dict[str, Any]:
     doc_context = build_document_context(files)
 
@@ -283,57 +387,36 @@ def run_document_agent(
 
     clean_ml_summary = "None"
     ml_chart_ids: List[str] = []
-    if ml_context and response_mode == "visual_report":
+    if ml_context and response_mode in ("data_analysis", "research_article"):
         ml_copy = {k: v for k, v in ml_context.items() if k != "mlCharts"}
         ml_chart_ids = [c["id"] for c in ml_context.get("mlCharts", []) if c.get("id")]
         ml_copy["available_ml_chart_ids"] = ml_chart_ids
         clean_ml_summary = json.dumps(ml_copy, indent=2, default=str)
 
     pred_block = json.dumps(prediction_result, indent=2, default=str) if prediction_result else "None"
+    mode_instructions = _get_mode_instructions(response_mode, generate_pdf=generate_pdf)
 
-    if response_mode == "summary_only":
-        mode_instructions = """ACTIVE MODE: SUMMARY ONLY (NO CHARTS, NO PDF, NO FULL DATA DUMP)
-- The user asked ONLY for a summary of the uploaded file(s).
-- DO NOT generate any charts (`"charts"` MUST be `[]`).
-- DO NOT include any `[[CHART:...]]` tags anywhere in `response_markdown`.
-- DO NOT dump raw rows or long multi-page reports.
-- Provide a crisp, high-signal **Executive Summary** (150–250 words) covering:
-  1. **Dataset / Document Scope:** File name, total rows/records, and key columns/topics.
-  2. **Key Highlights & Metrics:** 4–6 concise bullet points summarizing the most important trends, totals, ranges, and standout entries.
-  3. **Bottom-Line Takeaway:** 1–2 sentences summarizing what the data shows overall.
-- Set `"export_format": "none"`."""
-    elif response_mode == "quick_qa":
-        mode_instructions = """ACTIVE MODE: DIRECT QUESTION & ANSWER (CONCISE, NO UNREQUESTED CHARTS)
-- Answer the user's specific question directly and concisely (2–5 sentences or a compact table).
-- If `LIVE MODEL PREDICTION RESULT` is provided, state the exact predicted value and the trained model used.
-- Only include a chart if the user explicitly asked for one (`"charts": []` otherwise).
-- Set `"export_format": "none"`."""
-    else:
-        mode_instructions = """ACTIVE MODE: FULL DATA SCIENCE & VISUALIZATION REPORT
-- The user explicitly requested a full report, visualizations, or ML analysis.
-- Structure the response cleanly with:
-  1. **Executive Summary & Key Findings**
-  2. **Data Cleaning & Preprocessing Pipeline** (referencing `cleaningLogs`)
-  3. **Exploratory Data Analysis (EDA) & Statistical Insights** (include a clean Markdown table + embed `[[CHART:ml_corr_heatmap]]` and domain charts `[[CHART:chart_1]]` inline right inside the paragraphs discussing those trends)
-  4. **AutoML Model Benchmarking & Winning Model** (include the Model Comparison Leaderboard table + embed `[[CHART:ml_feature_importance]]` and `[[CHART:ml_actual_vs_pred]]` inline)
-  5. **Actionable Recommendations**
-- NEVER dump all charts at the bottom; place every `[[CHART:...]]` anchor inline inside the relevant section followed by 2–3 sentences interpreting the chart.
-- Set `"export_format": "pdf"`."""
+    system_prompt = f"""You are FileSpace AI, a meticulous Senior Data Analyst, Research Synthesizer, and Document Intelligence Assistant.
 
-    system_prompt = f"""You are FileSpace AI, an Autonomous Data Scientist & Document Intelligence Assistant.
+CORE HUMAN-QUALITY STANDARDS (APPLY TO EVERY RESPONSE):
+1. **Strict Evidence Grounding:** Base every number, metric, date, entity, and claim strictly on the `SOURCE DOCUMENTS` and `AUTOML` outputs. Never invent numbers, sample sizes, or fake citations. If something is missing from the source, state that transparently.
+2. **Clear Structure & Hierarchy:** Use clean Markdown headings (`###`), concise paragraphs, structured tables (`| col1 | col2 |`), and callout blockquotes (`>`) so a human reader can scan key takeaways in seconds and dive into details effortlessly.
+3. **Chart Schema (when charts are included):** Each entry in `"charts"` must follow:
+   `{{"id": "chart_1", "type": "bar | pie", "title": "Descriptive Title", "labels": ["A", "B"], "values": [10, 20], "x_label": "Category", "y_label": "Value"}}`
+   with exact numbers from the data and matching `[[CHART:chart_1]]` placed inline in `response_markdown`.
 
 {mode_instructions}
 
 OUTPUT FORMAT:
 Return ONLY a valid JSON object matching this exact schema:
 {{
-  "goal": "Concise summary of the user's request",
+  "goal": "Concise, descriptive title for this deliverable",
   "intent_type": "{response_mode}",
   "plan": ["Step 1", "Step 2"],
-  "export_format": "none | pdf",
+  "export_format": "{"pdf" if generate_pdf else "none"}",
   "charts": [],
   "response_markdown": "Clean Markdown formatted strictly according to the ACTIVE MODE rules above.",
-  "citations": ["Filename - Sheet: Sheet1"],
+  "citations": ["Filename - Section / Sheet"],
   "validated": true
 }}"""
 
@@ -360,14 +443,14 @@ SOURCE DOCUMENTS:
     raw_text, models_used = _generate_with_multi_provider_fallback(system_prompt, user_prompt)
     parsed = _extract_json_object(raw_text)
 
-    if response_mode != "visual_report":
-        # Strip any accidental chart tags or chart objects when user only asked for a summary / Q&A
+    visual_allowed = response_mode in ("data_analysis", "research_article", "paper_review")
+    if not visual_allowed:
         clean_md = re.sub(r"\[\[CHART:[^\]]+\]\]", "", parsed.get("response_markdown", "")).strip()
         return {
             "goal": parsed.get("goal", prompt[:100]),
             "intentType": response_mode,
             "plan": parsed.get("plan", []),
-            "exportFormat": "none",
+            "exportFormat": "pdf" if generate_pdf else "none",
             "charts": [],
             "mlCharts": [],
             "response": clean_md,
@@ -380,7 +463,11 @@ SOURCE DOCUMENTS:
     if not isinstance(custom_charts, list):
         custom_charts = []
 
-    pre_rendered_ml_charts = ml_context.get("mlCharts", []) if ml_context else []
+    pre_rendered_ml_charts = (
+        ml_context.get("mlCharts", [])
+        if (ml_context and response_mode in ("data_analysis", "research_article"))
+        else []
+    )
     combined_chart_refs = pre_rendered_ml_charts + custom_charts
 
     raw_markdown = parsed.get("response_markdown", "").strip()
@@ -388,9 +475,9 @@ SOURCE DOCUMENTS:
 
     return {
         "goal": parsed.get("goal", prompt[:100]),
-        "intentType": "visual_report",
+        "intentType": response_mode,
         "plan": parsed.get("plan", []),
-        "exportFormat": "pdf",
+        "exportFormat": "pdf" if generate_pdf else "none",
         "charts": custom_charts,
         "mlCharts": pre_rendered_ml_charts,
         "response": enriched_markdown,
